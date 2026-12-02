@@ -8,7 +8,7 @@ import (
 // Runaway telemetry. Mimir sometimes emits a reply that never ends: tens of thousands of tokens of text instead of a
 // tool call, either one line repeated over and over or long, unproductive deliberation. This file only measures it,
 // as numbers and without keeping any text, so the request log can show how often it happens and in which stream
-// (visible text or reasoning, which is never forwarded).
+// (visible text or reasoning).
 const (
 	runawayWindow    = 60  // non-empty lines compared with each other
 	runawayThreshold = 30  // identical lines inside the window that mark a loop

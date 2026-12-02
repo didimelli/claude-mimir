@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Reasoning efforts each API accepts. /anthropic validates them per model (slim rejects high and max, mimir rejects
@@ -31,8 +30,8 @@ type oaiInfo struct {
 	Effort        string
 	DroppedBlocks int // content blocks with no Chat Completions equivalent (thinking, documents, server tools, ...)
 	Replayed      int // thinking blocks sent back as reasoning_content
-	Injected      int // assistant turns given reasoning from the gateway's cache
-	Missed        int // assistant turns with tool calls the cache had no reasoning for
+	// user messages emitted right after tool results: mimir-pro's /v1 template drops all earlier reasoning at each one
+	UserAfterTool int
 	DroppedTools  int // server tools without an input schema
 }
 
@@ -41,8 +40,8 @@ type oaiMessage struct {
 	Content    any           `json:"content"`
 	ToolCalls  []oaiToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string        `json:"tool_call_id,omitempty"`
-	// ReasoningContent is the turn's earlier reasoning, for chat templates that keep it (Qwen preserve_thinking,
-	// GLM clear_thinking=false).
+	// ReasoningContent is the turn's earlier reasoning. Mimir's Qwen template keeps it; its GLM template keeps it only
+	// until the next user message, whatever clear_thinking says.
 	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
@@ -138,9 +137,8 @@ func toolResultText(b anthBlock) (string, []map[string]any) {
 // toChatCompletions translates an Anthropic Messages request into a Chat Completions request. Mid-conversation
 // system entries are folded first, exactly as on the /anthropic path (mimir-slim rejects them on /v1 too).
 // A non-nil replay sends earlier assistant thinking back as reasoning_content and merges replay into
-// chat_template_kwargs; nil drops thinking, as before. A turn without thinking whose tool_use ids are in cache gets
-// the reasoning the gateway kept for them.
-func toChatCompletions(body []byte, effort string, replay map[string]any, cache *reasonCache) ([]byte, oaiInfo, error) {
+// chat_template_kwargs; nil drops thinking, as before.
+func toChatCompletions(body []byte, effort string, replay map[string]any) ([]byte, oaiInfo, error) {
 	var info oaiInfo
 	var req struct {
 		Model      string            `json:"model"`
@@ -205,18 +203,6 @@ func toChatCompletions(body []byte, effort string, replay map[string]any, cache 
 				}
 			}
 			am.ReasoningContent = strings.Join(thoughts, "\n")
-			if replay != nil && len(thoughts) == 0 {
-				for _, tc := range am.ToolCalls {
-					if r, ok := cache.get(req.Model, tc.ID); ok {
-						am.ReasoningContent = r
-						info.Injected++
-						break
-					}
-				}
-				if am.ReasoningContent == "" && len(am.ToolCalls) > 0 {
-					info.Missed++
-				}
-			}
 			am.Content = strings.Join(texts, "\n\n")
 			if len(texts) == 0 && len(am.ToolCalls) > 0 {
 				am.Content = nil
@@ -225,9 +211,11 @@ func toChatCompletions(body []byte, effort string, replay map[string]any, cache 
 		default: // user
 			var texts []string
 			var images []map[string]any
+			hadTool := false
 			for _, b := range blocks {
 				switch b.Type {
 				case "tool_result":
+					hadTool = true
 					s, ims := toolResultText(b)
 					out = append(out, oaiMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: s})
 					images = append(images, ims...)
@@ -244,6 +232,9 @@ func toChatCompletions(body []byte, effort string, replay map[string]any, cache 
 				}
 			}
 			if len(texts) > 0 || len(images) > 0 {
+				if hadTool {
+					info.UserAfterTool++
+				}
 				out = append(out, oaiMessage{Role: "user", Content: userContent(texts, images)})
 			}
 		}
@@ -331,8 +322,17 @@ func textsOf(system json.RawMessage) []string {
 // ---- replies -------------------------------------------------------------------------------------------------
 
 type oaiUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+// anthropic reports usage the Anthropic way: input_tokens excludes the prompt tokens read from Mimir's prefix cache.
+func (u oaiUsage) anthropic() map[string]int {
+	c := u.PromptTokensDetails.CachedTokens
+	return map[string]int{"input_tokens": u.PromptTokens - c, "cache_read_input_tokens": c, "output_tokens": u.CompletionTokens}
 }
 
 func stopReason(finish string, sawTool bool) string {
@@ -363,7 +363,7 @@ func toolInput(args string) json.RawMessage {
 }
 
 // fromChatCompletion translates a non-streamed Chat Completions reply into an Anthropic message. It records the usage
-// in st, and the reasoning of a reply that called tools (for the reasoning cache).
+// in st.
 func fromChatCompletion(body []byte, st *oaiStats) ([]byte, error) {
 	var r struct {
 		ID      string `json:"id"`
@@ -392,15 +392,10 @@ func fromChatCompletion(body []byte, st *oaiStats) ([]byte, error) {
 		}
 	}
 	st.Usage, st.HaveUsage = r.Usage, true
-	if c.FinishReason != "length" {
-		for _, tc := range c.Message.ToolCalls {
-			st.ThoughtIDs = append(st.ThoughtIDs, tc.ID)
-		}
-		if len(st.ThoughtIDs) > 0 {
-			st.Thought = firstNonEmpty(c.Message.Reasoning, c.Message.ReasoningContent)
-		}
-	}
 	content := []any{}
+	if r := firstNonEmpty(c.Message.Reasoning, c.Message.ReasoningContent); r != "" {
+		content = append(content, map[string]string{"type": "thinking", "thinking": r, "signature": ""})
+	}
 	if c.Message.Content != nil && *c.Message.Content != "" {
 		content = append(content, map[string]string{"type": "text", "text": *c.Message.Content})
 	}
@@ -410,7 +405,7 @@ func fromChatCompletion(body []byte, st *oaiStats) ([]byte, error) {
 	msg := map[string]any{
 		"id": "msg_" + r.ID, "type": "message", "role": "assistant", "model": r.Model, "content": content,
 		"stop_reason": stopReason(c.FinishReason, len(c.Message.ToolCalls) > 0), "stop_sequence": nil,
-		"usage": map[string]int{"input_tokens": r.Usage.PromptTokens, "output_tokens": r.Usage.CompletionTokens},
+		"usage": r.Usage.anthropic(),
 	}
 	return marshal(msg), nil
 }
@@ -422,14 +417,11 @@ type oaiStats struct {
 	ReasoningChunks int
 	Measured        bool       // a streamed reply: Text and Reasoning are meaningful
 	Text            lineWindow // the visible reply, measured (runaway.go)
-	Reasoning       lineWindow // Mimir's reasoning, never forwarded, measured the same way
+	Reasoning       lineWindow // Mimir's reasoning, measured the same way
 	ToolCalls       int
 	LateFragments   int // argument fragments for a tool call already closed (dropped)
 	Truncated       bool
-	StreamError     string   // an error Mimir sent inside the stream
-	Thought         string   // the reasoning of a complete reply that called tools
-	ThoughtIDs      []string // the ids of those tool calls
-	Cached          bool     // Thought went into the reasoning cache
+	StreamError     string // an error Mimir sent inside the stream
 }
 
 func firstNonEmpty(a, b *string) string {
@@ -482,23 +474,12 @@ type chatStream struct {
 	started  bool
 	next     int    // index of the next content block
 	open     int    // index of the open block, -1 if none
-	openKind string // "text" or "tool"
+	openKind string // "thinking", "text" or "tool"
 	openTool int    // OpenAI tool_calls index of the open tool block
 	closed   map[int]bool
 	finish   string
 	sawTool  bool
-
-	onEnd   func()          // non-nil: collect reasoning and tool call ids, set stats.Thought, then call it at the end
-	thought strings.Builder // collected reasoning, up to reasonMaxBytes+1
-	ids     []string
-
-	pinged time.Time // last SSE ping, so a long reasoning phase is not silent toward the client
 }
-
-// pingEvery bounds how silent the client-facing stream may be while Mimir is reasoning. Claude Code aborts a stream
-// that sends it nothing for a few minutes ("Waiting for API response · will retry …"); the pings are the only thing
-// it gets during that window, because Mimir's reasoning is not forwarded.
-const pingEvery = 5 * time.Second
 
 func newChatStream(rc io.ReadCloser, stats *oaiStats) *chatStream {
 	stats.Measured = true
@@ -576,15 +557,13 @@ func (s *chatStream) handle(data []byte) {
 	for _, ch := range c.Choices {
 		d := ch.Delta
 		if r := firstNonEmpty(d.Reasoning, d.ReasoningContent); r != "" {
-			s.stats.ReasoningChunks++ // never shown: Mimir's reasoning has no signature Claude Code could replay
+			s.stats.ReasoningChunks++
 			s.stats.Reasoning.feed(r)
-			if s.onEnd != nil && s.thought.Len() <= reasonMaxBytes {
-				s.thought.WriteString(r)
+			if s.openKind != "thinking" || s.open < 0 {
+				// signature "" as Mimir's /anthropic sends it: Claude Code keeps the block and replays it next turn
+				s.openBlock("thinking", map[string]any{"type": "thinking", "thinking": "", "signature": ""})
 			}
-			if time.Since(s.pinged) >= pingEvery {
-				s.pinged = time.Now()
-				s.emit("ping", map[string]string{"type": "ping"})
-			}
+			s.emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.open, "delta": map[string]string{"type": "thinking_delta", "thinking": r}})
 		}
 		if d.Content != nil && *d.Content != "" {
 			s.stats.Text.feed(*d.Content)
@@ -609,7 +588,6 @@ func (s *chatStream) handle(data []byte) {
 				}
 				s.openBlock("tool", map[string]any{"type": "tool_use", "id": id, "name": name, "input": map[string]any{}})
 				s.openTool = tc.Index
-				s.ids = append(s.ids, id)
 				s.sawTool = true
 				s.stats.ToolCalls++
 			}
@@ -633,11 +611,6 @@ func (s *chatStream) end() {
 	if !s.started {
 		return
 	}
-	// before message_stop goes out, so the client's next request finds it
-	if s.onEnd != nil && !s.stats.Truncated && s.finish != "length" && len(s.ids) > 0 && s.thought.Len() <= reasonMaxBytes {
-		s.stats.Thought, s.stats.ThoughtIDs = s.thought.String(), s.ids
-		s.onEnd()
-	}
 	s.closeBlock()
 	stop := stopReason(s.finish, s.sawTool)
 	if s.finish == "" && s.stats.Truncated {
@@ -645,7 +618,7 @@ func (s *chatStream) end() {
 	}
 	u := s.stats.Usage
 	s.emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stop, "stop_sequence": nil},
-		"usage": map[string]int{"input_tokens": u.PromptTokens, "output_tokens": u.CompletionTokens}})
+		"usage": u.anthropic()})
 	s.emit("message_stop", map[string]string{"type": "message_stop"})
 	s.done = true
 }
