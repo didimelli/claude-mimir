@@ -95,6 +95,11 @@ func checkAnthStream(t *testing.T, raw []byte) streamResult {
 					t.Fatalf("%v in a text block", d["type"])
 				}
 				acc[i].WriteString(d["text"].(string))
+			case "thinking":
+				if d["type"] != "thinking_delta" {
+					t.Fatalf("%v in a thinking block", d["type"])
+				}
+				acc[i].WriteString(d["thinking"].(string))
 			case "tool_use":
 				if d["type"] != "input_json_delta" {
 					t.Fatalf("%v in a tool_use block", d["type"])
@@ -126,9 +131,12 @@ func checkAnthStream(t *testing.T, raw []byte) streamResult {
 		t.Fatal("no message_delta")
 	}
 	for i, b := range res.blocks {
-		if b["type"] == "text" {
+		switch b["type"] {
+		case "text":
 			b["text"] = acc[i].String()
-		} else {
+		case "thinking":
+			b["thinking"] = acc[i].String()
+		default:
 			b["input_json"] = acc[i].String()
 		}
 	}
@@ -145,7 +153,7 @@ func oaiChunk(delta string, finish string) string {
 	return fmt.Sprintf(`data: {"id":"c1","model":"mimir-pro","choices":[{"index":0,"finish_reason":%s,"delta":%s}],"usage":null}`+"\n\n", f, delta)
 }
 
-const oaiUsageChunk = `data: {"id":"c1","model":"","choices":[{"index":0,"delta":{}}],"usage":{"prompt_tokens":178,"completion_tokens":35}}` + "\n\n"
+const oaiUsageChunk = `data: {"id":"c1","model":"","choices":[{"index":0,"delta":{}}],"usage":{"prompt_tokens":178,"completion_tokens":35,"prompt_tokens_details":{"cached_tokens":128}}}` + "\n\n"
 
 // parallelToolStream is the shape Mimir's /v1 sends for three parallel tool calls (captured, reduced).
 func parallelToolStream() string {
@@ -179,20 +187,23 @@ func TestChatStreamParallelToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := checkAnthStream(t, out)
-	if len(res.blocks) != 3 || res.stopReason != "tool_use" {
+	if len(res.blocks) != 4 || res.stopReason != "tool_use" {
 		t.Fatalf("blocks %v stop %q", res.blocks, res.stopReason)
 	}
+	if b := res.blocks[0]; b["type"] != "thinking" || b["thinking"] != "I should read the three files." || b["signature"] != "" {
+		t.Errorf("reasoning block %v", b)
+	}
 	for i, f := range []string{"a", "b", "c"} {
-		b := res.blocks[i]
+		b := res.blocks[i+1]
 		if b["type"] != "tool_use" || b["id"] != "call-"+f || b["name"] != "read_file" || b["input_json"] != `{"path": "`+f+`.txt"}` {
 			t.Errorf("block %d: %v", i, b)
 		}
 	}
-	if res.usage["input_tokens"] != 178.0 || res.usage["output_tokens"] != 35.0 {
+	if res.usage["input_tokens"] != 50.0 || res.usage["cache_read_input_tokens"] != 128.0 || res.usage["output_tokens"] != 35.0 {
 		t.Errorf("usage %v", res.usage)
 	}
-	if !st.HaveUsage || st.ToolCalls != 3 || st.ReasoningChunks != 1 || strings.Contains(string(out), "three files") {
-		t.Errorf("stats %+v, or reasoning leaked", st)
+	if !st.HaveUsage || st.ToolCalls != 3 || st.ReasoningChunks != 1 {
+		t.Errorf("stats %+v", st)
 	}
 }
 
@@ -227,32 +238,30 @@ func TestChatStreamTextThenToolAndFinishes(t *testing.T) {
 	}
 }
 
-// A long reasoning phase is invisible to the client: without SSE pings the stream to Claude Code is silent for
-// minutes and the client aborts ("Waiting for API response · will retry"). Exactly one ping must go out, and it
-// must not leak the reasoning.
-func TestChatStreamPingsDuringReasoning(t *testing.T) {
+// Every reasoning chunk goes out as it arrives, so a long reasoning phase is never silent toward the client (Claude
+// Code aborts a stream that is quiet for minutes). Reasoning that resumes after text opens a new thinking block.
+func TestChatStreamForwardsReasoning(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(oaiChunk(`{"reasoning":"I should consider "}`, ""))
 	b.WriteString(oaiChunk(`{"reasoning":"many things at length"}`, ""))
-	b.WriteString(oaiChunk(`{"reasoning":"before answering"}`, ""))
 	b.WriteString(oaiChunk(`{"content":"done"}`, ""))
+	b.WriteString(oaiChunk(`{"reasoning_content":"one more"}`, ""))
 	b.WriteString(oaiChunk(`{}`, "stop"))
 	b.WriteString("data: [DONE]\n\n")
 	out, _, err := translateStream(t, strings.NewReader(b.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	pings := 0
+	deltas := 0
 	for _, ev := range parseAnthSSE(t, out) {
-		if ev.name == "ping" {
-			pings++
+		if d, _ := ev.data["delta"].(map[string]any); d != nil && d["type"] == "thinking_delta" {
+			deltas++
 		}
 	}
-	if pings != 1 || strings.Contains(string(out), "consider ") {
-		t.Fatalf("pings %d, reasoning leaked: %t in %s", pings, strings.Contains(string(out), "consider "), out)
-	}
-	if res := checkAnthStream(t, out); len(res.blocks) != 1 || res.blocks[0]["text"] != "done" || res.stopReason != "end_turn" {
-		t.Fatalf("blocks %v stop %q", res.blocks, res.stopReason)
+	res := checkAnthStream(t, out)
+	if deltas != 3 || len(res.blocks) != 3 || res.blocks[0]["thinking"] != "I should consider many things at length" ||
+		res.blocks[1]["text"] != "done" || res.blocks[2]["thinking"] != "one more" || res.stopReason != "end_turn" {
+		t.Fatalf("thinking deltas %d, blocks %v stop %q", deltas, res.blocks, res.stopReason)
 	}
 }
 
@@ -352,7 +361,7 @@ func chatReq(t *testing.T, body string, effort string) (map[string]any, oaiInfo)
 
 func chatReqReplay(t *testing.T, body string, effort string, replay map[string]any) (map[string]any, oaiInfo) {
 	t.Helper()
-	out, info, err := toChatCompletions([]byte(body), effort, replay, nil)
+	out, info, err := toChatCompletions([]byte(body), effort, replay)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,14 +533,17 @@ func TestFromChatCompletion(t *testing.T) {
 	var m map[string]any
 	_ = json.Unmarshal(out, &m)
 	c := m["content"].([]any)
-	if m["stop_reason"] != "tool_use" || len(c) != 3 || u.PromptTokens != 10 || strings.Contains(string(out), "secret") {
+	if m["stop_reason"] != "tool_use" || len(c) != 4 || u.PromptTokens != 10 {
 		t.Fatalf("%s", out)
 	}
-	if fmt.Sprint(c[1].(map[string]any)["input"]) != "map[a:1]" || fmt.Sprint(c[2].(map[string]any)["input"]) != "map[]" {
-		t.Errorf("inputs %v %v", c[1], c[2])
+	if th := c[0].(map[string]any); th["type"] != "thinking" || th["thinking"] != "secret" || th["signature"] != "" {
+		t.Errorf("reasoning block %v", th)
 	}
-	if id := c[2].(map[string]any)["id"]; id != "toolu_c9_1" || fmt.Sprint(st.ThoughtIDs) != "[x1 toolu_c9_1]" { // as the stream path names it
-		t.Errorf("empty id became %v, cached under %v", id, st.ThoughtIDs)
+	if fmt.Sprint(c[2].(map[string]any)["input"]) != "map[a:1]" || fmt.Sprint(c[3].(map[string]any)["input"]) != "map[]" {
+		t.Errorf("inputs %v %v", c[2], c[3])
+	}
+	if id := c[3].(map[string]any)["id"]; id != "toolu_c9_1" { // as the stream path names it
+		t.Errorf("empty id became %v", id)
 	}
 }
 
@@ -601,7 +613,7 @@ func TestGatewayOpenAIStream(t *testing.T) {
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" || resp.Header.Get("X-Upstream-Only") != "" {
 		t.Fatalf("%d %v", resp.StatusCode, resp.Header)
 	}
-	if res := checkAnthStream(t, b); len(res.blocks) != 3 {
+	if res := checkAnthStream(t, b); len(res.blocks) != 4 || res.blocks[0]["type"] != "thinking" {
 		t.Fatalf("%v", res.blocks)
 	}
 	got := r.mimir.last(t)
@@ -614,7 +626,7 @@ func TestGatewayOpenAIStream(t *testing.T) {
 		t.Errorf("translated body %s", got.body)
 	}
 	lg := r.logs(t)
-	if len(lg) != 1 || lg[0]["mimir_api"] != "openai" || lg[0]["input_tokens"] != 178.0 || lg[0]["output_tokens"] != 35.0 || lg[0]["tool_calls"] != 3.0 || lg[0]["error"] != nil {
+	if len(lg) != 1 || lg[0]["mimir_api"] != "openai" || lg[0]["input_tokens"] != 178.0 || lg[0]["cached_tokens"] != 128.0 || lg[0]["output_tokens"] != 35.0 || lg[0]["tool_calls"] != 3.0 || lg[0]["error"] != nil {
 		t.Fatalf("log %v", lg)
 	}
 	if strings.Contains(string(mustRead(t, r.logPath)), secretText) {
@@ -857,5 +869,67 @@ func TestLogCarriesLocalAndUTCTimestamps(t *testing.T) {
 	}
 	if want := utc.In(time.Local).Format("2006-01-02T15:04:05"); lg[0]["ts"] != want {
 		t.Fatalf("ts %v is not ts_utc in local time (%s)", lg[0]["ts"], want)
+	}
+}
+
+// The reasoning round trip: turn 1's reply, exactly as the client got it, is turn 2's history (Claude Code keeps
+// thinking blocks with an empty signature and sends them back). Replay models get it back as reasoning_content.
+func TestGatewayRoundTripsReasoning(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, model := range []string{"cubbit/mimir", "cubbit/mimir-slim"} {
+			r := newOpenAIRigWith(t, func(w http.ResponseWriter, _ *http.Request) {
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte(
+						`data: {"id":"c1","model":"m","choices":[{"delta":{"reasoning_content":"the key is "}}]}` + "\n\n" +
+							`data: {"id":"c1","model":"m","choices":[{"delta":{"reasoning_content":"42"}}]}` + "\n\n" +
+							`data: {"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"{}"}}]}}]}` + "\n\n" +
+							`data: {"id":"c1","model":"m","choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n"))
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":"c1","model":"m","choices":[{"finish_reason":"tool_calls","message":{"content":null,"reasoning":"the key is 42",
+				 "tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}]}}]}`))
+			}, func(c *config) {
+				c.replay = map[string]map[string]any{"cubbit/mimir": {"preserve_thinking": true}}
+			})
+			resp, b := r.post(t, "/v1/messages", []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"task"}]}`, model, stream)))
+			if resp.StatusCode != 200 {
+				t.Fatalf("stream=%v %s: %d %s", stream, model, resp.StatusCode, b)
+			}
+			var content []map[string]any
+			if stream {
+				for _, blk := range checkAnthStream(t, b).blocks {
+					if blk["type"] == "tool_use" {
+						blk["input"] = json.RawMessage(blk["input_json"].(string))
+						delete(blk, "input_json")
+					}
+					content = append(content, blk)
+				}
+			} else {
+				var m struct{ Content []map[string]any }
+				_ = json.Unmarshal(b, &m)
+				content = m.Content
+			}
+			if len(content) != 2 || content[0]["type"] != "thinking" || content[0]["thinking"] != "the key is 42" || content[0]["signature"] != "" {
+				t.Fatalf("stream=%v %s: reply %v", stream, model, content)
+			}
+			turn2, _ := json.Marshal(map[string]any{"model": model, "messages": []any{
+				map[string]any{"role": "user", "content": "task"},
+				map[string]any{"role": "assistant", "content": content},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "call_1", "content": "A"},
+					map[string]any{"type": "text", "text": "<system-reminder>a file changed</system-reminder>"}}},
+			}})
+			r.post(t, "/v1/messages", turn2)
+			if lg := r.logs(t); lg[0]["user_after_tool"] != nil || lg[1]["user_after_tool"] != 1.0 {
+				t.Errorf("stream=%v %s: user_after_tool %v, %v", stream, model, lg[0]["user_after_tool"], lg[1]["user_after_tool"])
+			}
+			var sent map[string]any
+			_ = json.Unmarshal(r.mimir.last(t).body, &sent)
+			a := sent["messages"].([]any)[1].(map[string]any)
+			want := map[string]any{"cubbit/mimir": "the key is 42", "cubbit/mimir-slim": nil}[model]
+			if a["reasoning_content"] != want {
+				t.Errorf("stream=%v %s: reasoning_content %v, want %v", stream, model, a["reasoning_content"], want)
+			}
+		}
 	}
 }
