@@ -30,7 +30,7 @@ type oaiInfo struct {
 	Effort        string
 	DroppedBlocks int // content blocks with no Chat Completions equivalent (thinking, documents, server tools, ...)
 	Replayed      int // thinking blocks sent back as reasoning_content
-	// user messages emitted right after tool results: mimir-pro's /v1 template drops all earlier reasoning at each one
+	// user messages emitted right after tool results; logged for correlating with Mimir's prefix cache
 	UserAfterTool int
 	DroppedTools  int // server tools without an input schema
 }
