@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs the gateway from this checkout: builds it-router and installs it, with run.sh, into the gateway directory
+# Installs the gateway from this checkout: builds it-router and autoguard (the dontAsk hook) and installs them, with run.sh, into the gateway directory
 # (default ~/.config/it-gateway, override with IT_GATEWAY_DIR; created if missing). Whatever it replaces is first copied to
 # <dir>/backup-<timestamp>/. It does not restart anything: restarting is a separate, deliberate step (see the README).
 #   deploy.sh --dry-run   show what would change, touch nothing
@@ -11,7 +11,7 @@ TS=$(date +%Y%m%d-%H%M%S)
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
 echo "repo: $REPO"; echo "dest: $DEST"
-( cd "$REPO" && test -z "$(gofmt -l .)" && go vet ./... && go build -o "$TMP/it-router" . )
+( cd "$REPO" && test -z "$(gofmt -l .)" && go vet ./... && go build -o "$TMP/it-router" . && go build -o "$TMP/autoguard" ./autoguard )
 cp "$REPO/deploy/run.sh" "$TMP/run.sh"
 [ -d "$DEST" ] || echo "dest does not exist yet: it is created"
 
@@ -19,7 +19,7 @@ plan() { # <name> <mode>
   local f=$1
   if [ ! -e "$DEST/$f" ]; then echo "  new      $f"; elif cmp -s "$TMP/$f" "$DEST/$f"; then echo "  same     $f"; else echo "  replace  $f"; fi
 }
-echo "changes:"; plan it-router; plan run.sh
+echo "changes:"; plan it-router; plan autoguard; plan run.sh
 api=${MIMIR_API:-$(sed -n 's/^MIMIR_API=\([a-z]*\).*/\1/p' "$DEST/env" 2>/dev/null | tail -1)}
 var=MIMIR_ANTHROPIC_URL; [ "${api:-anthropic}" = openai ] && var=MIMIR_OPENAI_URL
 if [ -z "${!var:-}" ] && ! grep -qs "^$var=." "$DEST/env"; then
@@ -28,7 +28,7 @@ fi
 [ $DRY = 1 ] && { echo "dry run: nothing changed"; exit 0; }
 
 mkdir -p "$DEST"; BK=$DEST/backup-$TS
-for f in it-router run.sh; do
+for f in it-router autoguard run.sh; do
   if [ -e "$DEST/$f" ]; then mkdir -p "$BK"; cp -p "$DEST/$f" "$BK/$f"; fi
   cp "$TMP/$f" "$DEST/$f.new.$$" && chmod +x "$DEST/$f.new.$$" && mv "$DEST/$f.new.$$" "$DEST/$f" # atomic replace
 done
