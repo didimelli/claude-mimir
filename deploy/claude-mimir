@@ -1,17 +1,55 @@
 #!/bin/bash
-# Claude Code routed through the local gateway (port 4000), for sessions that use Mimir subagents.
+# Claude Code routed through the local gateway (port 4000), with Mimir as the main model.
 # Plain `claude` goes straight to Anthropic. The gateway sends cubbit/* models to Mimir and everything else
 # to Anthropic untouched; it needs no extra headers.
 # Needs the gateway running: curl -s http://127.0.0.1:4000/router/health
+#
+# Defaults, each overridden by passing the flag yourself:
+#   --model cubbit/mimir-pro (CLAUDE_MIMIR_MODEL changes it; --model claude-… gives a Claude session with Mimir subagents)
+#   --permission-mode dontAsk when the model is cubbit/*: auto mode cannot check a Mimir main model, so autoguard does.
+#     An explicit --permission-mode auto with a cubbit/* model becomes dontAsk too.
 export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
-# Claude Code assumes 200k for model IDs it does not know and compacts Mimir subagents there. This gives them
+# Claude Code assumes 200k for model IDs it does not know and compacts Mimir sessions there. This gives them
 # Mimir's real window (1M for mimir and mimir-pro); it applies only to unrecognised IDs, never to Claude models.
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS=${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-1048576}
 unset ANTHROPIC_CUSTOM_HEADERS
-# Anthropic's auto-mode check does not cover a Mimir main model. With --permission-mode dontAsk, autoguard (installed
-# by deploy.sh) approves or blocks each tool call instead; in every other mode it stays silent.
+
+case ${1:-} in # subcommands take none of the session flags below
+  accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)
+    exec claude "$@" ;;
+esac
+
+model= mode= prev=
+for a in "$@"; do
+  case $prev in --model) model=$a ;; --permission-mode) mode=$a ;; esac
+  case $a in --model=*) model=${a#*=} ;; --permission-mode=*) mode=${a#*=} ;; esac
+  prev=$a
+done
+extra=()
+if [ -z "$model" ]; then
+  model=${CLAUDE_MIMIR_MODEL:-cubbit/mimir-pro}
+  extra+=(--model "$model")
+fi
+args=()
+if [[ $model == cubbit/* ]]; then
+  if [ -z "$mode" ]; then
+    extra+=(--permission-mode dontAsk)
+  elif [ "$mode" = auto ]; then
+    echo "claude-mimir: auto mode cannot check a Mimir main model; using dontAsk with autoguard" >&2
+    prev=
+    for a in "$@"; do
+      if [ "$prev" = --permission-mode ] && [ "$a" = auto ]; then a=dontAsk; fi
+      [ "$a" = --permission-mode=auto ] && a=--permission-mode=dontAsk
+      args+=("$a")
+      prev=$a
+    done
+    set -- "${args[@]}"
+  fi
+fi
+
+# autoguard (installed by deploy.sh) approves or blocks each tool call in dontAsk mode; in every other mode it is silent.
 AUTOGUARD=${AUTOGUARD:-$HOME/.config/it-gateway/autoguard}
 if [ -x "$AUTOGUARD" ]; then
-  exec claude --settings "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$AUTOGUARD\",\"timeout\":30,\"onFailure\":\"block\"}]}]}}" "$@"
+  extra+=(--settings "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$AUTOGUARD\",\"timeout\":30,\"onFailure\":\"block\"}]}]}}")
 fi
-exec claude "$@"
+exec claude "${extra[@]}" "$@"
