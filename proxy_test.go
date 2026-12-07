@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
 	"io"
@@ -254,6 +255,45 @@ func TestMimirErrorsAreRewritten(t *testing.T) {
 		}
 		if resp.Header.Get("Request-Id") != "req_x" {
 			t.Errorf("request id header lost")
+		}
+	}
+}
+
+func TestUnrecognizedAnthropicErrorBodyIsLogged(t *testing.T) {
+	gz := func(s string) []byte {
+		var b bytes.Buffer
+		w := gzip.NewWriter(&b)
+		_, _ = w.Write([]byte(s))
+		_ = w.Close()
+		return b.Bytes()
+	}
+	cases := []struct {
+		name, enc string
+		body      []byte
+		want      []string
+	}{
+		{"other json shape", "", []byte(`{"detail":"refused by policy"}`), []string{`encoding=""`, "refused by policy"}},
+		{"gzip, not json", "gzip", gz("upstream said no"), []string{`encoding="gzip"`, "upstream said no"}},
+		{"undecodable encoding", "br", []byte("\x1b\x02raw-br"), []string{`encoding="br"`, "raw-br"}},
+	}
+	for _, c := range cases {
+		r := newRig(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+			if c.enc != "" {
+				w.Header().Set("Content-Encoding", c.enc)
+			}
+			w.WriteHeader(400)
+			_, _ = w.Write(c.body)
+		})
+		resp, b := r.post(t, "/v1/messages", []byte(strings.Replace(string(convo(false)), "cubbit/mimir-pro", "claude-sonnet-5", 1)))
+		if resp.StatusCode != 400 || !bytes.Equal(b, c.body) {
+			t.Errorf("%s: client got %d %q, want the upstream body unchanged", c.name, resp.StatusCode, b)
+		}
+		lg := r.logs(t)
+		msg, _ := lg[0]["error"].(string)
+		for _, w := range c.want {
+			if !strings.Contains(msg, w) {
+				t.Errorf("%s: log error %q lacks %q", c.name, msg, w)
+			}
 		}
 	}
 }
