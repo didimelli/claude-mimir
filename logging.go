@@ -7,6 +7,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -147,20 +148,28 @@ func facts(s *requestShape) map[string]any {
 	}
 }
 
-// errorMessage is the message of an Anthropic-style error body, for the log (error text only).
+// errorMessage is the message of an Anthropic-style error body, for the log (error text only). A body of any other
+// shape, or one it cannot decode, is logged as a bounded excerpt so an unexpected upstream error still says something.
 func errorMessage(payload []byte, enc string) string {
 	raw := decodeBody(payload, enc)
-	if raw == nil {
-		return ""
-	}
 	var e struct {
 		Error struct {
 			Type    string `json:"type"`
 			Message any    `json:"message"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(raw, &e) != nil || (e.Error.Type == "" && e.Error.Message == nil) {
-		return ""
+	if raw == nil || json.Unmarshal(raw, &e) != nil || (e.Error.Type == "" && e.Error.Message == nil) {
+		if raw == nil {
+			raw = payload
+		}
+		if len(raw) == 0 {
+			return ""
+		}
+		excerpt := raw
+		if len(excerpt) > 300 {
+			excerpt = excerpt[:300]
+		}
+		return fmt.Sprintf("unrecognized error body (encoding=%q, %d bytes): %q", enc, len(payload), excerpt)
 	}
 	msg := ""
 	if e.Error.Message != nil {

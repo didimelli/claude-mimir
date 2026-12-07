@@ -8,4 +8,10 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
 # Mimir's real window (1M for mimir and mimir-pro); it applies only to unrecognised IDs, never to Claude models.
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS=${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-1048576}
 unset ANTHROPIC_CUSTOM_HEADERS
+# Anthropic's auto-mode check does not cover a Mimir main model. With --permission-mode dontAsk, autoguard (installed
+# by deploy.sh) approves or blocks each tool call instead; in every other mode it stays silent.
+AUTOGUARD=${AUTOGUARD:-$HOME/.config/it-gateway/autoguard}
+if [ -x "$AUTOGUARD" ]; then
+  exec claude --settings "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$AUTOGUARD\",\"timeout\":30,\"onFailure\":\"block\"}]}]}}" "$@"
+fi
 exec claude "$@"

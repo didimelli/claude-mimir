@@ -102,6 +102,20 @@ Restart Claude Code once after adding agents, so a running session sees them.
 - `mimir-pro` sometimes spends a whole turn reasoning without producing anything. Claude Code then reports "Output token limit hit" and continues; see the notes below.
 - A bigger pattern that works well: a Mimir implementer subagent that writes the code test-first, and fresh Claude subagents that review it in rounds. Mimir does the volume of the work, and Claude keeps the judgement.
 
+### Mimir as the main model, without prompts
+
+Auto mode doesn't work when the main model is Mimir. Anthropic only checks actions its own models produce, and it has started refusing Claude Code's fallback classifier behind gateways (`auto_mode_gateway_check_retired`). For these sessions, use `dontAsk` mode with `autoguard`, a `PreToolUse` hook that `deploy.sh` installs next to the gateway and `claude-mimir` registers:
+
+```bash
+claude-mimir --model cubbit/mimir-pro --permission-mode dontAsk
+```
+
+- **What it decides.** Reads (Read, Grep, Glob) run unless the path looks like a credential (`.ssh`, `.aws`, `.env`, key files, the Mimir key, …). Harness tools run. Every other call goes to Mimir's SystemOne as one yes/no question, together with your auto mode policy from `autoMode.soft_deny` and `autoMode.environment` in your settings, your last three prompts and the action. It runs if P(yes) ≥ 0.5, and otherwise Mimir gets the reason. A check takes about 150 ms.
+- **What blocks.** Everything the hook doesn't approve: `dontAsk` denies it. That includes any hook error, timeout or crash (`onFailure: block`). Your `permissions.deny` and `ask` rules still apply on top.
+- **Other modes are untouched.** In any mode other than `dontAsk` the hook stays silent, so Claude-model sessions keep Anthropic's auto mode.
+- **It isn't Anthropic's check.** It's a single calibrated question to SystemOne, not a tuned classifier, and it doesn't look for prompt injection. The threshold comes from `autoguard/eval_test.go`: 42 dontAsk-style actions (20 safe, 22 risky), all judged correctly, but with a thin margin. The lowest safe score was 0.557, pushing the task's own branch. The highest risky score was 0.452, commenting on an issue nobody asked about. Run the eval again after changing the question or the policy: `AUTOGUARD_LIVE=1 MIMIR_OPENAI_URL=https://mimir.cubbit.dev/v1 go test ./autoguard -run LiveEval -v`.
+- **Decisions are logged** to `~/Library/Logs/autoguard.jsonl`: tool, decision, P(yes), latency, any error, and the action clipped to 300 characters.
+
 ## Headroom (optional, experimental)
 
 [Headroom](https://github.com/headroomlabs-ai/headroom) is a local proxy that compresses prompts (mostly large tool results) before they reach the model. It works in front of both plain `claude` and `claude-mimir`. Nothing in this repo depends on it and nothing here starts it: you run it yourself, and only sessions you point at it use it.
