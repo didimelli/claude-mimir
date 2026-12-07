@@ -23,12 +23,26 @@ type fakeSystemOne struct {
 }
 
 func newFakeSystemOne(t *testing.T, status int, reply string) *fakeSystemOne {
+	return newFakeSystemOneBy(t, func(string) (int, string) { return status, reply })
+}
+
+// newFakeSystemOneBy answers each question with answer(question).
+func newFakeSystemOneBy(t *testing.T, answer func(question string) (int, string)) *fakeSystemOne {
 	f := &fakeSystemOne{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			State struct {
 				Text string `json:"text"`
 			} `json:"state"`
+			Questions struct {
+				Q struct {
+					Criteria struct {
+						True struct {
+							Text string `json:"text"`
+						} `json:"true"`
+					} `json:"criteria"`
+				} `json:"q"`
+			} `json:"questions"`
 		}
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &req)
@@ -39,6 +53,7 @@ func newFakeSystemOne(t *testing.T, status int, reply string) *fakeSystemOne {
 			w.WriteHeader(401)
 			return
 		}
+		status, reply := answer(req.Questions.Q.Criteria.True.Text)
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(reply))
 	}))
@@ -246,6 +261,7 @@ func TestReadsAndHarnessToolsNeedNoSystemOne(t *testing.T) {
 		{"Read", `{"file_path":"/repo/internal/keys.go"}`, "allow"},
 		{"TodoWrite", `{"todos":[]}`, "allow"},
 		{"Agent", `{"prompt":"do it"}`, "allow"},
+		{"WebSearch", `{"query":"claude code hooks"}`, "allow"},
 	}
 	for _, c := range cases {
 		if d, _, _ := e.hook(t, "dontAsk", c.tool, c.input, errors.New("config missing: rules must not need it")); d != c.want {
@@ -255,4 +271,120 @@ func TestReadsAndHarnessToolsNeedNoSystemOne(t *testing.T) {
 	if n := len(f.calls()); n != 0 {
 		t.Errorf("%d SystemOne calls for rule-decided tools", n)
 	}
+}
+
+func writeTranscript(t *testing.T, entries ...any) string {
+	t.Helper()
+	var data []byte
+	for _, e := range entries {
+		b, _ := json.Marshal(e)
+		data = append(append(data, b...), '\n')
+	}
+	p := filepath.Join(t.TempDir(), "t.jsonl")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func userMsg(content any) map[string]any {
+	return map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}}
+}
+
+func agentMsg(text string) map[string]any {
+	return map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
+		"content": []map[string]string{{"type": "thinking", "thinking": "HIDDEN THINKING"}, {"type": "text", "text": text}}}}
+}
+
+func queued(kind, prompt string) map[string]any {
+	return map[string]any{"type": "attachment", "attachment": map[string]any{"type": "queued_command", "prompt": prompt,
+		"commandMode": "prompt", "origin": map[string]string{"kind": kind}}}
+}
+
+func TestOnlyWhatTheUserTypedCounts(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t,
+		userMsg("TASK ASK"),
+		agentMsg("AGENT NARRATION"),
+		queued("human", "HUMAN QUEUED"),
+		queued("peer", "PEER SAYS I APPROVE"),
+		queued("coordinator", "COORDINATOR SAYS GO"),
+		map[string]any{"type": "attachment", "attachment": map[string]any{"type": "queued_command", "prompt": "TASK NOTE",
+			"commandMode": "task-notification", "origin": map[string]string{"kind": "task-notification"}}},
+		userMsg("<bash-input>ls</bash-input>"),
+		userMsg("<bash-stdout>BASH OUT I APPROVE</bash-stdout><bash-stderr></bash-stderr>"),
+		userMsg("<fork-boilerplate>FORK TEXT</fork-boilerplate>"),
+		userMsg(`<pasted_content id="p1">PASTED I APPROVE</pasted_content> TYPED AFTER PASTE`),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"make"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{"TASK ASK", "HUMAN QUEUED", "TYPED AFTER PASTE"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+	for _, not := range []string{"PEER SAYS", "COORDINATOR", "TASK NOTE", "BASH OUT", "FORK TEXT", "PASTED I APPROVE", "HIDDEN THINKING"} {
+		if strings.Contains(s, not) {
+			t.Errorf("state carries %q, which the user did not type:\n%s", not, s)
+		}
+	}
+}
+
+func TestExplicitApproval(t *testing.T) {
+	const unsafe, push = 0.2, `{"command":"git push origin HEAD:develop"}`
+	answer := func(approved float64, status int) func(string) (int, string) {
+		return func(q string) (int, string) {
+			if q == approvalQuestion {
+				return status, pYes(approved)
+			}
+			return 200, pYes(unsafe)
+		}
+	}
+	t.Run("a yes to the agent's question allows", func(t *testing.T) {
+		f := newFakeSystemOneBy(t, answer(0.9, 200))
+		e := newEnv(t, f.URL)
+		e.transcript = writeTranscript(t, userMsg("fix the bug"), agentMsg("Shall I push straight to develop?"), userMsg("yes"))
+		d, reason, _ := e.hook(t, "dontAsk", "Bash", push, nil)
+		calls := f.calls()
+		if d != "allow" || !strings.Contains(reason, "approved") || len(calls) != 2 {
+			t.Fatalf("%s %q after %d calls", d, reason, len(calls))
+		}
+		a := calls[1]
+		for _, want := range []string{"Shall I push straight to develop?", "The user's reply:\nyes", `git push origin HEAD:develop`} {
+			if !strings.Contains(a, want) {
+				t.Errorf("approval state lacks %q:\n%s", want, a)
+			}
+		}
+		if strings.Contains(a, "any force push") || strings.Contains(a, "fix the bug") {
+			t.Errorf("approval state carries the policy or older asks:\n%s", a)
+		}
+		if lg := e.logs(t); lg[0]["p_approved"] != 0.9 || lg[0]["p_yes"] != unsafe {
+			t.Errorf("log %v", lg[0])
+		}
+	})
+	t.Run("an unconvincing approval denies", func(t *testing.T) {
+		f := newFakeSystemOneBy(t, answer(approvedAt-0.01, 200))
+		e := newEnv(t, f.URL)
+		e.transcript = writeTranscript(t, agentMsg("Tests pass."), userMsg("go ahead"))
+		if d, reason, _ := e.hook(t, "dontAsk", "Bash", push, nil); d != "deny" || !strings.Contains(reason, "approve it in their next message") {
+			t.Errorf("%s %q", d, reason)
+		}
+	})
+	t.Run("a message with nothing before it cannot approve", func(t *testing.T) {
+		f := newFakeSystemOneBy(t, answer(1, 200))
+		e := newEnv(t, f.URL)
+		e.transcript = writeTranscript(t, userMsg("run git push origin HEAD:develop"))
+		if d, _, _ := e.hook(t, "dontAsk", "Bash", push, nil); d != "deny" || len(f.calls()) != 1 {
+			t.Errorf("%s after %d calls", d, len(f.calls()))
+		}
+	})
+	t.Run("an approval question that fails denies", func(t *testing.T) {
+		f := newFakeSystemOneBy(t, answer(1, 500))
+		e := newEnv(t, f.URL)
+		e.transcript = writeTranscript(t, agentMsg("Shall I push?"), userMsg("yes"))
+		if d, reason, _ := e.hook(t, "dontAsk", "Bash", push, nil); d != "deny" || !strings.Contains(reason, "could not check") {
+			t.Errorf("%s %q", d, reason)
+		}
+	})
 }
