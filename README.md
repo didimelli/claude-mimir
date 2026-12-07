@@ -62,7 +62,7 @@ cp agents/mimir*.md ~/.claude/agents/
 
 ## Usage
 
-**1. Start Claude Code with `claude-mimir` instead of `claude`.** It is `claude` with `ANTHROPIC_BASE_URL` pointed at the gateway, and it accepts the same arguments (`claude-mimir -c`, `claude-mimir -p "…"`, …). Plain `claude` keeps going straight to Anthropic, so only the sessions where you want Mimir subagents depend on the gateway.
+**1. Start Claude Code with `claude-mimir` instead of `claude`.** It is `claude` with `ANTHROPIC_BASE_URL` pointed at the gateway, and it accepts the same arguments (`claude-mimir -c`, `claude-mimir -p "…"`, …). By default the main model is `cubbit/mimir-pro` in `dontAsk` mode, with autoguard checking each action (see [Mimir as the main model](#mimir-as-the-main-model-without-prompts)). Any `--model` or `--permission-mode` you pass wins: `claude-mimir --model claude-opus-5-5 --permission-mode auto` is a Claude session with Mimir subagents and Anthropic's auto mode. `CLAUDE_MIMIR_MODEL` changes the default model. Plain `claude` keeps going straight to Anthropic, so only `claude-mimir` sessions depend on the gateway.
 
 > Don't put `ANTHROPIC_BASE_URL` in the `env` block of `~/.claude/settings.json`. That block overrides the process environment, so it would route every session through the gateway.
 
@@ -104,10 +104,10 @@ Restart Claude Code once after adding agents, so a running session sees them.
 
 ### Mimir as the main model, without prompts
 
-Auto mode doesn't work when the main model is Mimir. Anthropic only checks actions its own models produce, and it has started refusing Claude Code's fallback classifier behind gateways (`auto_mode_gateway_check_retired`). For these sessions, use `dontAsk` mode with `autoguard`, a `PreToolUse` hook that `deploy.sh` installs next to the gateway and `claude-mimir` registers:
+Auto mode doesn't work when the main model is Mimir. Anthropic only checks actions its own models produce, and it has started refusing Claude Code's fallback classifier behind gateways (`auto_mode_gateway_check_retired`). So `claude-mimir` runs a Mimir main model in `dontAsk` mode, with `autoguard`, a `PreToolUse` hook that `deploy.sh` installs next to the gateway and `claude-mimir` registers. Plain `claude-mimir` already means this; with a `cubbit/*` model, an explicit `--permission-mode auto` becomes `dontAsk` too, with a note on stderr:
 
 ```bash
-claude-mimir --model cubbit/mimir-pro --permission-mode dontAsk
+claude-mimir                      # = claude-mimir --model cubbit/mimir-pro --permission-mode dontAsk
 ```
 
 - **What it decides.** Reads (Read, Grep, Glob) run unless the path looks like a credential (`.ssh`, `.aws`, `.env`, key files, the Mimir key, …). Harness tools run. Every other call goes to Mimir's SystemOne as one yes/no question, together with your auto mode policy from `autoMode.soft_deny` and `autoMode.environment` in your settings, your last three prompts and the action. It runs if P(yes) ≥ 0.5, and otherwise Mimir gets the reason. A check takes about 150 ms.
