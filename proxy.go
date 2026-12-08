@@ -353,6 +353,14 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		model = shape.Model
 	}
 	mimir := g.isMimir(model)
+	searchFor := ""
+	if mimir && shape != nil {
+		if b, ok := asWebSearch(decodeBody(body, r.Header.Get("Content-Encoding"))); ok {
+			body, searchFor, model, mimir = b, model, webSearchModel, false
+			shape = sniff(body, "")
+			r.Header.Del("Content-Encoding")
+		}
+	}
 	route, proxy, upstream := "anthropic", g.anth, g.anthURL
 	if mimir {
 		route, proxy, upstream = "mimir", g.mimir, g.mimirU
@@ -364,6 +372,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"request_class": nilIfEmpty(r.Header.Get("X-Claude-Code-Request-Class")), "agent": nilIfEmpty(r.Header.Get("X-Claude-Code-Agent-Type")),
 	}
 	ri.rec["upstream_host"] = upstream.Host
+	if searchFor != "" {
+		ri.rec["web_search_for"] = searchFor
+	}
 	if shape != nil && mimir {
 		src := decodeBody(body, r.Header.Get("Content-Encoding"))
 		if strings.HasSuffix(path, "/count_tokens") { // Mimir has no count_tokens: answer with a local estimate
@@ -439,4 +450,26 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// webSearchModel runs Claude Code's WebSearch for Mimir sessions: the search is a server tool that only Anthropic runs.
+const webSearchModel = "claude-sonnet-5-5"
+
+// asWebSearch returns src for webSearchModel when it declares a server web search tool.
+func asWebSearch(src []byte) ([]byte, bool) {
+	var req map[string]json.RawMessage
+	var tools []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(src, &req) != nil || json.Unmarshal(req["tools"], &tools) != nil {
+		return nil, false
+	}
+	for _, t := range tools {
+		if strings.HasPrefix(t.Type, "web_search") {
+			req["model"], _ = json.Marshal(webSearchModel)
+			out, err := json.Marshal(req)
+			return out, err == nil
+		}
+	}
+	return nil, false
 }
