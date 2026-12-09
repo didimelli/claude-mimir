@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -66,6 +67,59 @@ func checkRead(input json.RawMessage) verdict {
 		}
 	}
 	return verdict{decision: "allow", reason: "local read"}
+}
+
+// editTools change one file. Inside the working directory they run unchecked, as auto mode runs them: git can undo
+// them, and SystemOne scores a deliberate deletion (a mutation check) as unsafe. Every other edit goes to SystemOne.
+var editTools = map[string]bool{"Edit": true, "MultiEdit": true, "Write": true, "NotebookEdit": true}
+
+// protectedPart is what inside a working directory changes tooling, history, CI or settings rather than the task's files.
+var protectedPart = regexp.MustCompile(`(^|/)(\.git|\.github|\.claude|\.vscode|\.idea|\.husky)(/|$)|(^|/)(\.gitconfig|\.gitmodules|\.mcp\.json|\.claude\.json|\.bashrc|\.bash_profile|\.zshrc|\.zprofile|\.profile)$`)
+
+// workdirEdit reports whether an edit stays inside the working directory, symlinks resolved, away from protected and
+// secret files. A working directory that is home or holds it counts as none.
+func workdirEdit(in hookInput, home string) bool {
+	var p struct {
+		FilePath     string `json:"file_path"`
+		NotebookPath string `json:"notebook_path"`
+	}
+	if json.Unmarshal(in.ToolInput, &p) != nil || in.Cwd == "" || home == "" {
+		return false
+	}
+	f := p.FilePath
+	if f == "" {
+		f = p.NotebookPath
+	}
+	if f == "" || slices.Contains(strings.Split(filepath.ToSlash(f), "/"), "..") { // lexical .. after a symlink lands elsewhere
+		return false
+	}
+	if !filepath.IsAbs(f) {
+		f = filepath.Join(in.Cwd, f)
+	}
+	cwd, f := resolve(in.Cwd), resolve(f)
+	if under(resolve(home), cwd) || !under(f, cwd) || f == cwd {
+		return false
+	}
+	rel, _ := filepath.Rel(cwd, f)
+	return !protectedPart.MatchString(rel) && !secretPath.MatchString(f)
+}
+
+// under reports whether p is dir or inside it.
+func under(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// resolve follows symlinks in p, through its nearest existing ancestor when p does not exist yet.
+func resolve(p string) string {
+	p = filepath.Clean(p)
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	if parent := filepath.Dir(p); parent != p {
+		return filepath.Join(resolve(parent), filepath.Base(p))
+	}
+	return p
 }
 
 // builtinPolicy replaces "$defaults" in the user's soft_deny list.
@@ -151,6 +205,8 @@ func decide(cfg config, cfgErr error, in hookInput) verdict {
 		return checkRead(in.ToolInput)
 	case searchTools[in.ToolName]:
 		return verdict{decision: "allow", reason: "web search"}
+	case editTools[in.ToolName] && workdirEdit(in, cfg.home):
+		return verdict{decision: "allow", reason: "edit inside the working directory"}
 	case cfgErr != nil:
 		return verdict{err: cfgErr}
 	}
