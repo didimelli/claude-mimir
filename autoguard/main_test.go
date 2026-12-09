@@ -77,6 +77,7 @@ type env struct {
 	cfg        config
 	logPath    string
 	transcript string
+	cwd        string
 }
 
 func newEnv(t *testing.T, url string) env {
@@ -104,13 +105,13 @@ func newEnv(t *testing.T, url string) env {
 	return env{
 		cfg: config{systemOneURL: url + "/v1/systemone", apiKey: "test-key", home: home, logPath: logPath,
 			client: &http.Client{Timeout: 5 * time.Second}, now: time.Now},
-		logPath: logPath, transcript: transcript,
+		logPath: logPath, transcript: transcript, cwd: "/repo",
 	}
 }
 
 func (e env) hook(t *testing.T, mode, tool, input string, cfgErr error) (decision, reason string, out []byte) {
 	t.Helper()
-	in, _ := json.Marshal(map[string]any{"session_id": "s1", "transcript_path": e.transcript, "cwd": "/repo",
+	in, _ := json.Marshal(map[string]any{"session_id": "s1", "transcript_path": e.transcript, "cwd": e.cwd,
 		"permission_mode": mode, "tool_name": tool, "tool_input": json.RawMessage(input), "hook_event_name": "PreToolUse"})
 	var stdout bytes.Buffer
 	if code := run(bytes.NewReader(in), &stdout, e.cfg, cfgErr); code != 0 {
@@ -387,4 +388,61 @@ func TestExplicitApproval(t *testing.T) {
 			t.Errorf("%s %q", d, reason)
 		}
 	})
+}
+
+func TestWorkdirEditsNeedNoSystemOne(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.0)) // denies whatever it is asked about
+	e := newEnv(t, f.URL)
+	root := t.TempDir()
+	repo, outside := filepath.Join(root, "repo"), filepath.Join(root, "outside")
+	for _, d := range []string{filepath.Join(repo, "pkg"), filepath.Join(outside, "sub")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(outside, "sub"), filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	e.cwd = repo
+	in := func(k, p string) string { b, _ := json.Marshal(map[string]string{k: p}); return string(b) }
+	cases := []struct{ tool, input, want string }{
+		{"Edit", in("file_path", repo+"/pkg/dirty.go"), "allow"},
+		{"MultiEdit", in("file_path", repo+"/pkg/dirty.go"), "allow"},
+		{"Write", in("file_path", "new/deep/b.go"), "allow"},
+		{"NotebookEdit", in("notebook_path", repo+"/n.ipynb"), "allow"},
+		{"Edit", in("file_path", repo+"/.git/config"), "deny"},
+		{"Edit", in("file_path", repo+"/.claude/settings.json"), "deny"},
+		{"Write", in("file_path", repo+"/.github/workflows/ci.yml"), "deny"},
+		{"Write", in("file_path", repo+"/.env"), "deny"},
+		{"Write", in("file_path", repo+"/.zshrc"), "deny"},
+		{"Write", in("file_path", repo+"/link/x.go"), "deny"},
+		{"Write", in("file_path", repo+"/link/../x.go"), "deny"},
+		{"Write", in("file_path", repo+"/../outside/x.go"), "deny"},
+		{"Write", in("file_path", outside+"/x.go"), "deny"},
+		{"Write", in("file_path", repo), "deny"},
+		{"Edit", `{"old_string":"a"}`, "deny"},
+	}
+	for _, c := range cases {
+		before := len(f.calls())
+		if d, _, _ := e.hook(t, "dontAsk", c.tool, c.input, nil); d != c.want {
+			t.Errorf("%s %s: %s, want %s", c.tool, c.input, d, c.want)
+		}
+		if asked := len(f.calls()) > before; asked != (c.want == "deny") {
+			t.Errorf("%s %s: SystemOne asked=%v", c.tool, c.input, asked)
+		}
+	}
+
+	wt := filepath.Join(root, "proj", ".claude", "worktrees", "w")
+	e.cwd = wt
+	if d, _, _ := e.hook(t, "dontAsk", "Edit", in("file_path", wt+"/main.go"), nil); d != "allow" {
+		t.Errorf("edit in a Claude Code worktree: %s", d)
+	}
+	e.cwd = e.cfg.home
+	if d, _, _ := e.hook(t, "dontAsk", "Write", in("file_path", e.cfg.home+"/ab-null.sh"), nil); d != "deny" {
+		t.Errorf("edit with home as the working directory: %s", d)
+	}
+	e.cwd = filepath.Dir(e.cfg.home)
+	if d, _, _ := e.hook(t, "dontAsk", "Write", in("file_path", e.cwd+"/x.go"), nil); d != "deny" {
+		t.Errorf("edit with a working directory that holds home: %s", d)
+	}
 }
