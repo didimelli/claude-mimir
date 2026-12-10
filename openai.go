@@ -40,8 +40,7 @@ type oaiMessage struct {
 	Content    any           `json:"content"`
 	ToolCalls  []oaiToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string        `json:"tool_call_id,omitempty"`
-	// ReasoningContent is the turn's earlier reasoning. Mimir's Qwen template keeps it; its GLM template keeps it only
-	// until the next user message, whatever clear_thinking says.
+	// ReasoningContent is the turn's earlier reasoning, sent back for the models whose templates keep it (see replay).
 	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 

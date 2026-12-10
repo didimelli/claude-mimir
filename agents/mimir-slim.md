@@ -1,6 +1,6 @@
 ---
 name: mimir-slim
-description: Delegate small, fast, cheap tasks (lookups, simple searches, short summaries, quick file checks) to Cubbit's Mimir Slim model. Context is limited to ~262k tokens, so avoid huge inputs.
+description: Delegate small, fast, cheap tasks (lookups, simple searches, short summaries, quick file checks) to Cubbit's Mimir Slim model, the same upstream model as Mimir Small. Context is limited to ~262k tokens, so avoid huge inputs.
 model: cubbit/mimir-slim
 ---
 

@@ -681,8 +681,8 @@ func TestParseConfigMimirAPI(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	cfg, err := parseConfig([]string{"--mimir-api", "openai"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_OPENAI_URL": "https://m/v1/"}))
 	if err != nil || cfg.mimirAPI != "openai" || cfg.mimirURL != "https://m/v1" ||
-		fmt.Sprint(cfg.effort) != "map[cubbit/mimir:medium cubbit/mimir-pro:high cubbit/mimir-slim:high]" ||
-		fmt.Sprint(cfg.replay) != "map[cubbit/mimir:map[preserve_thinking:true] cubbit/mimir-pro:map[clear_thinking:false]]" {
+		fmt.Sprint(cfg.effort) != "map[cubbit/mimir:medium cubbit/mimir-duo:high cubbit/mimir-pro:high cubbit/mimir-slim:high cubbit/mimir-small:high]" ||
+		fmt.Sprint(cfg.replay) != "map[cubbit/mimir:map[preserve_thinking:true] cubbit/mimir-duo:map[clear_thinking:false] cubbit/mimir-pro:map[clear_thinking:false]]" {
 		t.Fatalf("%+v %v", cfg, err)
 	}
 	cfg, err = parseConfig([]string{"--mimir-effort", "cubbit/mimir-pro=none"}, env(map[string]string{"MIMIR_API": "openai", "MIMIR_API_KEY": "k", "MIMIR_OPENAI_URL": "https://m/v1"}))

@@ -26,7 +26,7 @@ Mimir has an Anthropic-compatible endpoint, but Claude Code can't use it as is. 
   - fields Mimir rejects dropped;
   - stream repairs;
   - an explicit reasoning effort per model;
-  - earlier reasoning replayed to `mimir` and `mimir-pro` (`openai` mode);
+  - earlier reasoning replayed to `mimir`, `mimir-pro` and `mimir-duo` (`openai` mode);
   - jev: `cubbit/mimir-jev` answers typed yes/no questions through Mimir `/systemone` (the last user message is the question, earlier turns the evidence) — reply is the jev JSON, verdict in the request log;
   - a local `count_tokens`;
   - error messages rewritten into the shapes Claude Code acts on.
@@ -66,15 +66,17 @@ cp agents/mimir*.md ~/.claude/agents/
 
 > Don't put `ANTHROPIC_BASE_URL` in the `env` block of `~/.claude/settings.json`. That block overrides the process environment, so it would route every session through the gateway.
 
-**2. Have Mimir subagents.** A subagent runs on Mimir when its `model:` is a `cubbit/` model. The three in `agents/` cover the common cases:
+**2. Have Mimir subagents.** A subagent runs on Mimir when its `model:` is a `cubbit/` model. The five in `agents/` cover the common cases:
 
 | Agent | Model | Use it for |
 |---|---|---|
-| `mimir-pro` | `cubbit/mimir-pro` | hard reasoning, large-context analysis, substantial multi-step work (1M context) |
+| `mimir-pro` | `cubbit/mimir-pro` | hard reasoning, large-context analysis, substantial multi-step work (1M context); same upstream model as `mimir-duo` (Amazon Ergo) |
+| `mimir-duo` | `cubbit/mimir-duo` | the same upstream model as `mimir-pro` (Amazon Ergo), under its own alias |
 | `mimir` | `cubbit/mimir` | routine delegated work: reading code, summarising, small edits (1M context) |
-| `mimir-slim` | `cubbit/mimir-slim` | small, fast tasks: lookups, short summaries, quick checks (262k context) |
+| `mimir-slim` | `cubbit/mimir-slim` | small, fast tasks: lookups, short summaries, quick checks (262k context); same upstream model as `mimir-small` (Qwen) |
+| `mimir-small` | `cubbit/mimir-small` | the same upstream model as `mimir-slim` (Qwen), under its own alias |
 
-The windows are what Mimir's `/v1` reports (`max_model_len`); `/anthropic` rejects somewhat earlier (about 900k and 229k). Claude Code doesn't know these models, so on its own it assumes 200k and compacts a Mimir subagent there. `claude-mimir` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576`, which applies only to model IDs Claude Code doesn't recognise, so Mimir subagents get the full window and Claude models keep theirs. `mimir-slim` overflowing its smaller window is fine: the gateway turns Mimir's rejection into `prompt is too long`, and Claude Code compacts and retries.
+The windows are what Mimir's `/v1` reports (`max_model_len`); `/anthropic` rejects somewhat earlier (about 900k and 229k). Claude Code doesn't know these models, so on its own it assumes 200k and compacts a Mimir subagent there. `claude-mimir` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576`, which applies only to model IDs Claude Code doesn't recognise, so Mimir subagents get the full window and Claude models keep theirs. `mimir-slim` and `mimir-small` overflowing their smaller window is fine: the gateway turns Mimir's rejection into `prompt is too long`, and Claude Code compacts and retries.
 
 A minimal agent definition, for writing your own (`~/.claude/agents/<name>.md`):
 
@@ -99,7 +101,7 @@ Restart Claude Code once after adding agents, so a running session sees them.
 
 - Mimir caches prompt prefixes, but only while each request repeats the previous one byte for byte, so its reasoning travels in Claude Code's history as `thinking` blocks.
 - Mimir streams report no token usage, so Claude Code's usage and cost figures don't include Mimir turns.
-- `mimir-pro` sometimes spends a whole turn reasoning without producing anything. Claude Code then reports "Output token limit hit" and continues; see the notes below.
+- `mimir-pro` (and its alias `mimir-duo`) sometimes spends a whole turn reasoning without producing anything. Claude Code then reports "Output token limit hit" and continues; see the notes below.
 - A bigger pattern that works well: a Mimir implementer subagent that writes the code test-first, and fresh Claude subagents that review it in rounds. Mimir does the volume of the work, and Claude keeps the judgement.
 
 ### Mimir as the main model, without prompts
@@ -241,9 +243,9 @@ Mimir serves the same models on two endpoints, and the gateway can use either (`
 
 - **`openai`**: the gateway translates each Anthropic Messages request into a Chat Completions request for `/v1`, and the reply (streamed or not) back into the Anthropic format. It writes the Anthropic stream itself, so the stream is well-formed by construction. Token usage is real, and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) works on every model.
   - Request: the system prompt becomes a system message; mid-conversation system entries are folded as on `/anthropic`; text and images become content parts; `tool_use` blocks become `tool_calls` and `tool_result` blocks become `role: tool` messages; tools, `tool_choice`, `max_tokens`, `stop_sequences`, `temperature` and `top_p` map across.
-  - Earlier reasoning: for `cubbit/mimir` and `cubbit/mimir-pro`, the `thinking` blocks of each assistant turn are joined with newlines and sent back as that message's `reasoning_content`, and the router adds `chat_template_kwargs`: `preserve_thinking: true` for `mimir` (Qwen), `clear_thinking: false` for `mimir-pro` (GLM, which needs the reasoning exactly as generated). Measured on Mimir's `/v1` by prompt token counts (2026-12-03, after a transient server-side `clear_thinking` override on our account was removed): both `mimir` and `mimir-pro` keep replayed reasoning across tool calls and user messages, with the flags above or without any (the same probes on 2026-12-02, run under that override, showed `mimir-pro` dropping it at the next user message — that was the override, not the template; Mimir's `/anthropic` keeps it in all cases). Keys the client already sent in `chat_template_kwargs` are kept. `cubbit/mimir-slim` (DeepSeek) gets no replay and its thinking is dropped as before, because it loops less without earlier reasoning. `redacted_thinking` and server tool blocks are always dropped. Against the same backend, replaying reasoning to Qwen with `preserve_thinking` cut run time about 2x. The log counts replayed blocks in `replayed_thinking`.
+  - Earlier reasoning: for `cubbit/mimir`, `cubbit/mimir-pro` and `cubbit/mimir-duo`, the `thinking` blocks of each assistant turn are joined with newlines and sent back as that message's `reasoning_content`, and the router adds `chat_template_kwargs`: `preserve_thinking: true` for `mimir`, `clear_thinking: false` for `mimir-pro` and `mimir-duo` (one upstream model). Measured on Mimir's `/v1` by prompt token counts (2026-12-03, after a transient server-side `clear_thinking` override on our account was removed): both `mimir` and `mimir-pro` keep replayed reasoning across tool calls and user messages, with the flags above or without any (the same probes on 2026-12-02, run under that override, showed `mimir-pro` dropping it at the next user message — that was the override, not the template; Mimir's `/anthropic` keeps it in all cases). Keys the client already sent in `chat_template_kwargs` are kept. `cubbit/mimir-slim` and `cubbit/mimir-small` (one upstream model) get no replay and their thinking is dropped as before. `redacted_thinking` and server tool blocks are always dropped. Against the same backend, replaying reasoning to `mimir` with `preserve_thinking` cut run time about 2x. The log counts replayed blocks in `replayed_thinking`.
   - Reply: text deltas, tool calls and their argument fragments become Anthropic blocks in order; `finish_reason` maps to `stop_reason` (`stop` → `end_turn`, `length` → `max_tokens`, `tool_calls` → `tool_use`); reasoning becomes a `thinking` block with an empty signature, the shape Mimir's `/anthropic` sends, which Claude Code keeps in its history and sends back on every later request, so the reasoning comes back through the `thinking` replay above; usage reports Mimir's cached prompt tokens as `cache_read_input_tokens`; errors are converted, with the same rewrites as below.
-  - `--mimir-effort model=effort` sets the reasoning effort per model. Claude Code's own effort is never forwarded; each model gets an explicit level it accepts: `medium` for `cubbit/mimir`, `high` for `cubbit/mimir-pro` (GLM accepts only `low` and `high` and turns `medium` or anything else into `max`) and `high` for `cubbit/mimir-slim` (DeepSeek rejects `medium`). The probe below predates that finding: its `medium` runs on `mimir-pro` were probably running at `max`. On a deliberately hard probe prompt (7 runs each): no effort sent gave 1 runaway, a median of 201 s and up to 14k reasoning chunks; `none` gave 0, 88 s and up to 5.6k; `low` gave 0, 53 s and up to 7.1k; `medium` gave 0, 158 s and up to 10k; `high` gave 1 runaway in 14 runs over two batches. Set `low` if `mimir-pro` turns are too slow.
+  - `--mimir-effort model=effort` sets the reasoning effort per model. Claude Code's own effort is never forwarded; each model gets an explicit level: `medium` for `cubbit/mimir`, `high` for `cubbit/mimir-pro` and `cubbit/mimir-duo`, and `high` for `cubbit/mimir-slim` and `cubbit/mimir-small`. The aliases are one upstream model each, so they share a level. The probe below predates the per-model levels: its `medium` runs on `mimir-pro`, then GLM, were probably running at `max`. On a deliberately hard probe prompt (7 runs each): no effort sent gave 1 runaway, a median of 201 s and up to 14k reasoning chunks; `none` gave 0, 88 s and up to 5.6k; `low` gave 0, 53 s and up to 7.1k; `medium` gave 0, 158 s and up to 10k; `high` gave 1 runaway in 14 runs over two batches. Set `low` if `mimir-pro` turns are too slow.
 - **`anthropic`**: the request goes to `/anthropic` nearly as is, and the gateway repairs what that endpoint gets wrong (the notes below).
 
 Why `openai` exists: on `/anthropic`, `mimir-pro` sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes, and none of `thinking`, `output_config.effort` or `budget_tokens` stops it. On a probe prompt, 4 of 7 runs did that on `/anthropic`, and 0 of 7 on `/v1` with effort `low` or `medium`. See issue #4.
@@ -260,9 +262,9 @@ What the Mimir leg changes, and why. Each item was found by probing Mimir with r
   - No earlier message changes, so the prompt prefix stays stable.
   - An entry wedged between a `tool_use` and its `tool_result` moves after the result.
 - **Dropped fields:** `metadata` (Anthropic account identifiers), `context_management`, `thinking` and `output_config`. Effort is validated per model and differently for each (`slim` rejects `high`/`max`, `mimir` rejects `medium`, `thinking: adaptive` alone fails on `slim`).
-- **Pinned effort for `mimir-pro`.** Left to its default, `mimir-pro` sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes.
+- **Pinned effort for `mimir-pro` and `mimir-duo`.** Left to its default, the model sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes.
   - On a probe prompt, sending nothing gave 4 runaways in 7 runs. Adaptive thinking with effort `low` or `high` gave 0. `budget_tokens` and `thinking: disabled` made no difference.
-  - So the gateway sends `thinking: {type: adaptive}` with `output_config: {effort: high}` for `cubbit/mimir-pro`.
+  - So the gateway sends `thinking: {type: adaptive}` with `output_config: {effort: high}` for `cubbit/mimir-pro` and `cubbit/mimir-duo`, which are one upstream model.
   - `--mimir-effort model=effort` changes it (repeatable), and `--mimir-effort none` turns it off.
   - On long agent contexts it reduces runaways but doesn't remove them.
 - **Stream repairs.** Mimir's SSE streams have three kinds of defect that Claude Code rejects, either silently (it retries the turn without streaming, paying twice) or as "The response stream was malformed" with a lost tool call. The gateway fixes them and counts each fix in `stream_fixes`.
