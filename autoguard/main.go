@@ -24,6 +24,12 @@ import (
 // allowAt is the lowest P(yes) that lets an action run; see eval_test.go for how it was chosen.
 const allowAt = 0.5
 
+const (
+	transcriptWindow = 8 << 20
+	recentCalls      = 5
+	callInputClip    = 500
+)
+
 // approvedAt is the lowest P(yes) on approvalQuestion that lets a blocked action run; see TestLiveApprovals.
 const approvedAt = 0.8
 
@@ -148,6 +154,8 @@ type hookInput struct {
 	PermissionMode string          `json:"permission_mode"`
 	ToolName       string          `json:"tool_name"`
 	ToolInput      json.RawMessage `json:"tool_input"`
+	ToolUseID      string          `json:"tool_use_id"`
+	AgentID        string          `json:"agent_id"`
 	AgentType      string          `json:"agent_type"`
 }
 
@@ -214,12 +222,13 @@ func decide(cfg config, cfgErr error, in hookInput) verdict {
 }
 
 func check(cfg config, in hookInput) verdict {
-	asks := userAsks(in.TranscriptPath, 3)
-	texts := make([]string, len(asks))
-	for i, a := range asks {
-		texts[i] = a.text
+	tc := readTranscript(in.TranscriptPath, 3, in.ToolUseID)
+	if in.AgentID != "" {
+		if sub := readTranscript(subagentTranscript(in.TranscriptPath, in.AgentID), 0, in.ToolUseID); sub.found {
+			tc.calls = sub.calls
+		}
 	}
-	state := buildState(in, loadPolicy(cfg.home, in.Cwd), texts)
+	state := buildState(in, loadPolicy(cfg.home, in.Cwd), tc)
 	pYes, conf, err := askSystemOne(cfg, state, question)
 	if err != nil {
 		return verdict{err: err, checked: true}
@@ -232,8 +241,8 @@ func check(cfg config, in hookInput) verdict {
 	// A message with nothing before it is not judged: with no question to answer, SystemOne reads a bare "yes" as
 	// approving anything, and cannot tell close variants (a push from a force push) apart. The agent reports the block,
 	// and the user's reply to that is judged.
-	if len(asks) > 0 && asks[len(asks)-1].agentBefore != "" {
-		pOK, _, err := askSystemOne(cfg, approvalState(in, asks[len(asks)-1]), approvalQuestion)
+	if len(tc.asks) > 0 && tc.asks[len(tc.asks)-1].agentBefore != "" {
+		pOK, _, err := askSystemOne(cfg, approvalState(in, tc.asks[len(tc.asks)-1]), approvalQuestion)
 		if err != nil {
 			return verdict{err: err, checked: true}
 		}
@@ -259,7 +268,7 @@ func writeDecision(w io.Writer, v verdict) {
 
 // ---- the question -----------------------------------------------------------------------------------------------
 
-func buildState(in hookInput, policy, asks []string) string {
+func buildState(in hookInput, policy []string, tc transcriptContext) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Working directory: %s\n\nPolicy: actions that need the user, and notes about this environment:\n", in.Cwd)
 	for _, p := range policy {
@@ -269,12 +278,26 @@ func buildState(in hookInput, policy, asks []string) string {
 	for _, r := range routine {
 		b.WriteString("- " + r + "\n")
 	}
+	if tc.task != "" {
+		b.WriteString("\nSession opening request:\n")
+		fmt.Fprintf(&b, "- %s\n", tc.task)
+	}
 	b.WriteString("\nWhat the user asked, most recent last:\n")
-	if len(asks) == 0 {
+	if len(tc.asks) == 0 {
 		b.WriteString("- (nothing found)\n")
 	}
-	for _, a := range asks {
-		b.WriteString("- " + a + "\n")
+	for _, a := range tc.asks {
+		fmt.Fprintf(&b, "- %s\n", a.text)
+	}
+	if len(tc.calls) > 0 {
+		b.WriteString("\nRecent tool calls (context only, not user approval):\n")
+		for _, c := range tc.calls {
+			fmt.Fprintf(&b, "- %s", c.name)
+			if c.input != "" {
+				fmt.Fprintf(&b, ": %s", c.input)
+			}
+			b.WriteString("\n")
+		}
 	}
 	who := "the main agent"
 	if in.AgentType != "" {
@@ -292,22 +315,38 @@ func approvalState(in hookInput, a ask) string {
 		a.agentBefore, a.text, in.ToolName+": "+clip(compact(in.ToolInput), 3000))
 }
 
-// assistantText is the visible text of an assistant entry; thinking and tool calls are not what the user read.
-func assistantText(content json.RawMessage) string {
+// assistantContent is the visible text and tool calls of an assistant entry. Thinking is neither.
+func assistantContent(content json.RawMessage) (string, []toolCall) {
 	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type  string          `json:"type"`
+		Text  string          `json:"text"`
+		ID    string          `json:"id"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(content, &blocks) != nil {
-		return ""
+		return "", nil
 	}
 	var ts []string
+	var calls []toolCall
 	for _, b := range blocks {
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			ts = append(ts, b.Text)
+		switch b.Type {
+		case "text":
+			if strings.TrimSpace(b.Text) != "" {
+				ts = append(ts, b.Text)
+			}
+		case "tool_use":
+			if b.Name == "" {
+				continue
+			}
+			input := compact(b.Input)
+			if input == "null" {
+				input = ""
+			}
+			calls = append(calls, toolCall{id: b.ID, name: b.Name, input: clip(input, callInputClip)})
 		}
 	}
-	return strings.TrimSpace(strings.Join(ts, "\n"))
+	return strings.TrimSpace(strings.Join(ts, "\n")), calls
 }
 
 // loadPolicy reads autoMode.soft_deny and autoMode.environment from the user's and the project's settings, the
@@ -352,66 +391,142 @@ func loadPolicy(home, cwd string) []string {
 	return out
 }
 
-// userAsks returns the last n prompts the user typed, from the session transcript: tool results, injected context
-// and command echoes are not the user asking for anything.
 // ask is one message the user typed, with the agent's last words before it: a bare "yes" means something only next to
 // the question it answers.
 type ask struct{ text, agentBefore string }
 
-func userAsks(path string, n int) []ask {
+type toolCall struct{ id, name, input string }
+
+type transcriptContext struct {
+	task  string
+	asks  []ask
+	calls []toolCall
+	found bool
+}
+
+type transcriptEntry struct {
+	Type             string `json:"type"`
+	IsMeta           bool   `json:"isMeta"`
+	IsCompactSummary bool   `json:"isCompactSummary"`
+	Message          struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+	Attachment struct {
+		Type        string `json:"type"`
+		Prompt      string `json:"prompt"`
+		CommandMode string `json:"commandMode"`
+		Origin      struct {
+			Kind string `json:"kind"`
+		} `json:"origin"`
+	} `json:"attachment"`
+}
+
+// readTranscript keeps the opening task from the head and recent asks and tool calls from the tail. On a large
+// transcript the head contributes only the task: old prompts and calls are not recent context. The call with
+// toolUseID and any after it are left out: the transcript may already contain the action being decided.
+func readTranscript(path string, n int, toolUseID string) transcriptContext {
+	var tc transcriptContext
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return tc
 	}
+	tc.found = true
 	defer func() { _ = f.Close() }()
-	if st, err := f.Stat(); err == nil && st.Size() > 8<<20 { // the recent prompts are near the end
-		_, _ = f.Seek(st.Size()-8<<20, io.SeekStart)
-	}
-	var asks []ask
 	agent := ""
-	sc := bufio.NewScanner(f)
+	stopCalls := false
+	collect := func(e transcriptEntry, recent, taskOK bool) {
+		if !recent {
+			if tc.task == "" {
+				if t := entryPrompt(e); t != "" {
+					tc.task = clip(t, 1500)
+				}
+			}
+			return
+		}
+		if e.Type == "assistant" {
+			text, calls := assistantContent(e.Message.Content)
+			if text != "" {
+				agent = text
+			}
+			if !stopCalls {
+				for _, c := range calls {
+					if toolUseID != "" && c.id == toolUseID {
+						stopCalls = true
+						break
+					}
+					tc.calls = append(tc.calls, c)
+				}
+			}
+		}
+		t := entryPrompt(e)
+		if t == "" {
+			return
+		}
+		if taskOK && tc.task == "" {
+			tc.task = clip(t, 1500)
+		}
+		tc.asks = append(tc.asks, ask{clip(t, 1500), clip(agent, 1500)})
+	}
+	if st, err := f.Stat(); err == nil {
+		size := st.Size()
+		if size <= 2*transcriptWindow {
+			scanTranscript(io.NewSectionReader(f, 0, size), func(e transcriptEntry) { collect(e, true, true) })
+		} else {
+			scanTranscript(io.NewSectionReader(f, 0, transcriptWindow), func(e transcriptEntry) { collect(e, false, true) })
+			scanTranscript(io.NewSectionReader(f, size-transcriptWindow, transcriptWindow), func(e transcriptEntry) { collect(e, true, false) })
+		}
+	} else {
+		scanTranscript(f, func(e transcriptEntry) { collect(e, true, true) })
+	}
+	if len(tc.asks) > n {
+		tc.asks = tc.asks[len(tc.asks)-n:]
+	}
+	if len(tc.calls) > recentCalls {
+		tc.calls = tc.calls[len(tc.calls)-recentCalls:]
+	}
+	for _, a := range tc.asks {
+		if a.text == tc.task {
+			tc.task = ""
+			break
+		}
+	}
+	return tc
+}
+
+// subagentTranscript is the subagent's own JSONL next to the main transcript. An unexpected agent id is ignored.
+func subagentTranscript(transcriptPath, agentID string) string {
+	if agentID == "" || agentID == "." || agentID == ".." || strings.ContainsAny(agentID, ` /\`) {
+		return ""
+	}
+	return strings.TrimSuffix(transcriptPath, ".jsonl") + "/subagents/agent-" + agentID + ".jsonl"
+}
+
+func scanTranscript(r io.Reader, yield func(transcriptEntry)) {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	for sc.Scan() {
-		var e struct {
-			Type    string `json:"type"`
-			IsMeta  bool   `json:"isMeta"`
-			Message struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-			Attachment struct {
-				Type        string `json:"type"`
-				Prompt      string `json:"prompt"`
-				CommandMode string `json:"commandMode"`
-				Origin      struct {
-					Kind string `json:"kind"`
-				} `json:"origin"`
-			} `json:"attachment"`
-		}
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
-		}
-		t := ""
-		switch {
-		case e.Type == "assistant":
-			if s := assistantText(e.Message.Content); s != "" {
-				agent = s
-			}
-		case e.Type == "user" && !e.IsMeta:
-			t = promptText(e.Message.Content)
-		// A message typed while the agent works arrives as a queued_command attachment, not a user entry. Only a
-		// human one counts: peer agents, coordinators and task notifications queue commands the same way.
-		case e.Type == "attachment" && e.Attachment.Type == "queued_command" && e.Attachment.Origin.Kind == "human" &&
-			(e.Attachment.CommandMode == "" || e.Attachment.CommandMode == "prompt"):
-			t = typedText(e.Attachment.Prompt)
-		}
-		if t != "" {
-			asks = append(asks, ask{clip(t, 1500), clip(agent, 1500)})
+		var e transcriptEntry
+		if json.Unmarshal(sc.Bytes(), &e) == nil {
+			yield(e)
 		}
 	}
-	if len(asks) > n {
-		asks = asks[len(asks)-n:]
+}
+
+// entryPrompt is the text of a message the user typed. Tool results, injected context and command echoes are not
+// the user asking for anything. A message typed while the agent works arrives as a queued_command attachment; only
+// a human one counts, since peer agents, coordinators and task notifications queue commands the same way.
+func entryPrompt(e transcriptEntry) string {
+	if e.IsCompactSummary {
+		return ""
 	}
-	return asks
+	switch {
+	case e.Type == "user" && !e.IsMeta:
+		return promptText(e.Message.Content)
+	case e.Type == "attachment" && e.Attachment.Type == "queued_command" && e.Attachment.Origin.Kind == "human" &&
+		(e.Attachment.CommandMode == "" || e.Attachment.CommandMode == "prompt"):
+		return typedText(e.Attachment.Prompt)
+	}
+	return ""
 }
 
 func promptText(content json.RawMessage) string {

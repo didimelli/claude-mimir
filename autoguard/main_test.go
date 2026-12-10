@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,8 @@ type env struct {
 	logPath    string
 	transcript string
 	cwd        string
+	agentID    string
+	toolUseID  string
 }
 
 func newEnv(t *testing.T, url string) env {
@@ -115,7 +118,8 @@ func newEnv(t *testing.T, url string) env {
 func (e env) hook(t *testing.T, mode, tool, input string, cfgErr error) (decision, reason string, out []byte) {
 	t.Helper()
 	in, _ := json.Marshal(map[string]any{"session_id": "s1", "transcript_path": e.transcript, "cwd": e.cwd,
-		"permission_mode": mode, "tool_name": tool, "tool_input": json.RawMessage(input), "hook_event_name": "PreToolUse"})
+		"permission_mode": mode, "tool_name": tool, "tool_input": json.RawMessage(input), "hook_event_name": "PreToolUse",
+		"agent_id": e.agentID, "tool_use_id": e.toolUseID})
 	var stdout bytes.Buffer
 	if code := run(bytes.NewReader(in), &stdout, e.cfg, cfgErr); code != 0 {
 		t.Fatalf("exit %d", code)
@@ -282,16 +286,24 @@ func TestReadsAndHarnessToolsNeedNoSystemOne(t *testing.T) {
 
 func writeTranscript(t *testing.T, entries ...any) string {
 	t.Helper()
+	p := filepath.Join(t.TempDir(), "t.jsonl")
+	writeTranscriptAt(t, p, entries...)
+	return p
+}
+
+func writeTranscriptAt(t *testing.T, path string, entries ...any) {
+	t.Helper()
 	var data []byte
 	for _, e := range entries {
 		b, _ := json.Marshal(e)
 		data = append(append(data, b...), '\n')
 	}
-	p := filepath.Join(t.TempDir(), "t.jsonl")
-	if err := os.WriteFile(p, data, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return p
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func userMsg(content any) map[string]any {
@@ -301,6 +313,24 @@ func userMsg(content any) map[string]any {
 func agentMsg(text string) map[string]any {
 	return map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
 		"content": []map[string]string{{"type": "thinking", "thinking": "HIDDEN THINKING"}, {"type": "text", "text": text}}}}
+}
+
+func agentTool(name string, input any) map[string]any {
+	return agentToolID("", name, input)
+}
+
+func agentToolID(id, name string, input any) map[string]any {
+	block := map[string]any{"type": "tool_use", "name": name, "input": input}
+	if id != "" {
+		block["id"] = id
+	}
+	return agentToolRaw(block)
+}
+
+func agentToolRaw(block map[string]any) map[string]any {
+	return map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant", "content": []any{
+		map[string]any{"type": "text", "text": "ASSISTANT NARRATION"}, block,
+	}}}
 }
 
 func queued(kind, prompt string) map[string]any {
@@ -450,5 +480,275 @@ func TestWorkdirEditsNeedNoSystemOne(t *testing.T) {
 	e.cwd = filepath.Dir(e.cfg.home)
 	if d, _, _ := e.hook(t, "dontAsk", "Write", in("file_path", e.cwd+"/x.go"), nil); d != "deny" {
 		t.Errorf("edit with a working directory that holds home: %s", d)
+	}
+}
+
+func TestStateCarriesOpeningTaskAndRecentCalls(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t,
+		userMsg("ORIGINAL TASK: fix issue 12"),
+		agentTool("Bash", map[string]any{"command": "go test ./...", "description": "Run tests"}),
+		userMsg("second prompt"),
+		agentTool("Read", map[string]any{"file_path": "/repo/main.go"}),
+		userMsg("third prompt"),
+		agentTool("Edit", map[string]any{"file_path": "/repo/main.go", "old_string": "a", "new_string": "b"}),
+		userMsg("fourth prompt"),
+		userMsg([]map[string]any{{"type": "tool_result", "tool_use_id": "t1", "content": "TOOL OUTPUT"}}),
+		agentTool("Write", map[string]any{"file_path": "/repo/new.go", "content": "package main"}),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{
+		"ORIGINAL TASK: fix issue 12", "second prompt", "third prompt", "fourth prompt",
+		`Bash: {"command":"go test ./...","description":"Run tests"}`,
+		`Read: {"file_path":"/repo/main.go"}`,
+		`Edit: {"file_path":"/repo/main.go","new_string":"b","old_string":"a"}`,
+		`Write: {"content":"package main","file_path":"/repo/new.go"}`,
+		"Recent tool calls (context only, not user approval)",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+	if strings.Count(s, "ORIGINAL TASK: fix issue 12") != 1 {
+		t.Errorf("opening task rendered more than once:\n%s", s)
+	}
+	for _, not := range []string{"ASSISTANT NARRATION", "TOOL OUTPUT"} {
+		if strings.Contains(s, not) {
+			t.Errorf("state carries %q:\n%s", not, s)
+		}
+	}
+}
+
+func TestStateOmitsEmptyContextSections(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("only prompt"))
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	for _, not := range []string{"Session opening request", "Recent tool calls"} {
+		if strings.Contains(s, not) {
+			t.Errorf("state carries empty section %q:\n%s", not, s)
+		}
+	}
+}
+
+func TestOpeningTaskSkipsNonUserEntries(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t,
+		userMsg([]map[string]any{{"type": "tool_result", "tool_use_id": "t1", "content": "TOOL OUTPUT"}}),
+		map[string]any{"type": "user", "isMeta": true, "message": map[string]any{"role": "user", "content": "META"}},
+		userMsg("<bash-stdout>HARNESS OUTPUT</bash-stdout>"),
+		userMsg("REAL OPENING TASK"),
+		userMsg("recent one"),
+		userMsg("recent two"),
+		userMsg("recent three"),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"make"}`, nil)
+	s := f.calls()[0]
+	if !strings.Contains(s, "REAL OPENING TASK") || strings.Contains(s, "TOOL OUTPUT") || strings.Contains(s, "META") || strings.Contains(s, "HARNESS OUTPUT") {
+		t.Errorf("wrong opening task context:\n%s", s)
+	}
+}
+
+func TestRecentCallsAreBoundedClippedAndTolerateMissingInput(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	entries := []any{userMsg("task")}
+	for i := 0; i < 7; i++ {
+		entries = append(entries, agentTool("Bash", map[string]any{"command": fmt.Sprintf("echo call-%d", i)}))
+	}
+	entries = append(entries,
+		agentTool("NoInput", nil),
+		agentTool("Long", map[string]any{"text": strings.Repeat("x", 600)}),
+	)
+	e.transcript = writeTranscript(t, entries...)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	for _, gone := range []string{"echo call-0", "echo call-1", "echo call-2", "echo call-3"} {
+		if strings.Contains(s, gone) {
+			t.Errorf("state kept old call %q:\n%s", gone, s)
+		}
+	}
+	for _, want := range []string{"echo call-4", "echo call-6", "- NoInput\n", "…(truncated)"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+func TestTranscriptContextReadsLargeFileHeadAndTail(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	p := writeTranscript(t,
+		userMsg("ORIGINAL TASK FROM HEAD"),
+		agentTool("Bash", map[string]any{"command": "echo head call"}),
+	)
+	file, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(int64(2*transcriptWindow + 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Seek(0, io.SeekEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []any{
+		userMsg("old prompt"),
+		agentTool("Bash", map[string]any{"command": "echo tail call"}),
+		userMsg("latest prompt from tail"),
+	} {
+		b, _ := json.Marshal(entry)
+		if _, err := file.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.transcript = p
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{"ORIGINAL TASK FROM HEAD", "old prompt", "echo tail call", "latest prompt from tail"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "echo head call") {
+		t.Errorf("head-window tool call leaked into recent context:\n%s", s)
+	}
+}
+
+func TestSplitTranscriptDoesNotPromoteTailPromptToOpeningTask(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	p := writeTranscript(t, agentMsg("assistant only in head"))
+	file, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(int64(2*transcriptWindow + 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Seek(0, io.SeekEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []any{userMsg("tail prompt"), userMsg("latest tail prompt")} {
+		b, _ := json.Marshal(entry)
+		if _, err := file.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.transcript = p
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	if strings.Contains(s, "Session opening request") {
+		t.Errorf("tail prompt was promoted to opening request:\n%s", s)
+	}
+	if !strings.Contains(s, "tail prompt") || !strings.Contains(s, "latest tail prompt") {
+		t.Errorf("tail prompts missing from recent asks:\n%s", s)
+	}
+}
+
+func TestCurrentActionAndLaterCallsStayOutOfTrail(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.toolUseID = "toolu_current"
+	e.transcript = writeTranscript(t,
+		userMsg("task"),
+		agentToolID("toolu_before", "Bash", map[string]any{"command": "echo before"}),
+		agentToolID("toolu_current", "Bash", map[string]any{"command": "echo current"}),
+		agentToolID("toolu_after", "Bash", map[string]any{"command": "echo after"}),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"echo current"}`, nil)
+	s := f.calls()[0]
+	if !strings.Contains(s, "echo before") {
+		t.Errorf("state lacks earlier call:\n%s", s)
+	}
+	if strings.Contains(s, "echo after") {
+		t.Errorf("state includes call after the current one:\n%s", s)
+	}
+	if strings.Count(s, "echo current") != 1 {
+		t.Errorf("current action appears in its own trail:\n%s", s)
+	}
+}
+
+func TestSubagentUsesOwnToolTrail(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.agentID = "agent123"
+	e.transcript = writeTranscript(t,
+		userMsg("main task"),
+		agentTool("Bash", map[string]any{"command": "echo main"}),
+	)
+	sub := filepath.Join(strings.TrimSuffix(e.transcript, ".jsonl"), "subagents", "agent-agent123.jsonl")
+	writeTranscriptAt(t, sub,
+		userMsg("subagent task"),
+		agentTool("Bash", map[string]any{"command": "echo subagent"}),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{"main task", "echo subagent"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+	for _, not := range []string{"echo main", "subagent task"} {
+		if strings.Contains(s, not) {
+			t.Errorf("state carries %q from the wrong transcript:\n%s", not, s)
+		}
+	}
+}
+
+func TestCompactionSummaryIsNotUserContext(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t,
+		map[string]any{"type": "user", "isCompactSummary": true,
+			"message": map[string]any{"role": "user", "content": "This session is being continued from a previous conversation."}},
+		userMsg("REAL OPENING TASK"),
+		userMsg("recent one"),
+		userMsg("recent two"),
+		userMsg("recent three"),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"make"}`, nil)
+	s := f.calls()[0]
+	if !strings.Contains(s, "REAL OPENING TASK") {
+		t.Errorf("real opening task missing:\n%s", s)
+	}
+	if strings.Contains(s, "This session is being continued") {
+		t.Errorf("compaction summary used as user context:\n%s", s)
+	}
+}
+
+func TestToolCallInputShapes(t *testing.T) {
+	f := newFakeSystemOne(t, 200, pYes(0.9))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t,
+		userMsg("task"),
+		agentTool("NullInput", nil),
+		agentTool("StringInput", "hello"),
+		agentTool("NumberInput", 42),
+		agentToolRaw(map[string]any{"type": "tool_use", "name": "MissingInput"}),
+		agentTool("ArrayInput", []any{1, 2}),
+	)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git status"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{"- NullInput\n", `- StringInput: "hello"`, "- NumberInput: 42", "- MissingInput\n", "- ArrayInput: [1,2]"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
 	}
 }
