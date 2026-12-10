@@ -43,15 +43,15 @@ func TestClaudeMimirWrapper(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{"bare", nil, nil, []string{"--model", "cubbit/mimir-pro", "--permission-mode", "dontAsk", hook}},
+		{"bare", nil, nil, []string{"--model", "cubbit/mimir-duo", "--permission-mode", "dontAsk", hook}},
 		{"resume keeps its args", nil, []string{"--resume", "abc", "fix it"},
-			[]string{"--model", "cubbit/mimir-pro", "--permission-mode", "dontAsk", hook, "--resume", "abc", "fix it"}},
+			[]string{"--model", "cubbit/mimir-duo", "--permission-mode", "dontAsk", hook, "--resume", "abc", "fix it"}},
 		{"auto becomes dontAsk", nil, []string{"--permission-mode", "auto"},
-			[]string{"--model", "cubbit/mimir-pro", hook, "--permission-mode", "dontAsk"}},
+			[]string{"--model", "cubbit/mimir-duo", hook, "--permission-mode", "dontAsk"}},
 		{"auto= becomes dontAsk", nil, []string{"--permission-mode=auto", "-c"},
-			[]string{"--model", "cubbit/mimir-pro", hook, "--permission-mode=dontAsk", "-c"}},
+			[]string{"--model", "cubbit/mimir-duo", hook, "--permission-mode=dontAsk", "-c"}},
 		{"explicit mode kept", nil, []string{"--permission-mode", "acceptEdits"},
-			[]string{"--model", "cubbit/mimir-pro", hook, "--permission-mode", "acceptEdits"}},
+			[]string{"--model", "cubbit/mimir-duo", hook, "--permission-mode", "acceptEdits"}},
 		{"other mimir model", nil, []string{"--model=cubbit/mimir"},
 			[]string{"--permission-mode", "dontAsk", hook, "--model=cubbit/mimir"}},
 		{"claude model keeps auto", nil, []string{"--model", "claude-opus-5-5", "--permission-mode", "auto"},
