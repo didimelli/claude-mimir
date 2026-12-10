@@ -505,7 +505,7 @@ func TestParseConfigMimirEffort(t *testing.T) {
 		}
 	}
 	cfg, err := parseConfig(nil, env(nil))
-	if err != nil || cfg.effort["cubbit/mimir-pro"] != "high" {
+	if err != nil || cfg.effort["cubbit/mimir-pro"] != "high" || cfg.effort["cubbit/mimir-duo"] != "high" {
 		t.Fatalf("default: %v %v", cfg.effort, err)
 	}
 	cfg, _ = parseConfig([]string{"--mimir-effort", "cubbit/mimir-pro=low", "--mimir-effort", "cubbit/mimir=high"}, env(nil))

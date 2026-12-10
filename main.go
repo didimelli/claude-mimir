@@ -41,7 +41,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	fs.StringVar(&cfg.mimirAPI, "mimir-api", api, "which Mimir API to talk to: anthropic (/anthropic, passthrough) or openai (/v1, translated) (default $MIMIR_API or anthropic)")
 	fs.StringVar(&cfg.mimirURL, "mimir-url", "", "Mimir endpoint for the chosen API (default $MIMIR_ANTHROPIC_URL or $MIMIR_OPENAI_URL)")
-	fs.Var(&efforts, "mimir-effort", "model=effort, the reasoning effort sent to Mimir (repeatable; 'none' alone sends nothing; default cubbit/mimir-pro=high on anthropic; on openai cubbit/mimir=medium, cubbit/mimir-pro=high, cubbit/mimir-slim=high)")
+	fs.Var(&efforts, "mimir-effort", "model=effort, the reasoning effort sent to Mimir (repeatable; 'none' alone sends nothing; default cubbit/mimir-pro=high and cubbit/mimir-duo=high on anthropic; on openai cubbit/mimir=medium, cubbit/mimir-pro=high, cubbit/mimir-duo=high, cubbit/mimir-slim=high, cubbit/mimir-small=high)")
 	maxText := 24 << 10
 	if v := getenv("IT_MAX_REPLY_TEXT"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -72,17 +72,26 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		cfg.prefix = []string{"cubbit/"}
 	}
 	valid, urlVar := anthropicEfforts, "MIMIR_ANTHROPIC_URL"
-	cfg.effort = map[string]string{"cubbit/mimir-pro": "high"}
+	// mimir-pro and mimir-duo are one upstream model, so both get the pinned effort.
+	cfg.effort = map[string]string{"cubbit/mimir-pro": "high", "cubbit/mimir-duo": "high"}
 	switch cfg.mimirAPI {
 	case "anthropic":
 	case "openai":
-		// Explicit levels each model accepts: GLM (mimir-pro) takes only low and high and turns anything else into max;
-		// DeepSeek (mimir-slim) rejects medium.
+		// The aliases are one upstream model each: mimir-pro is mimir-duo, and mimir-small is mimir-slim, so each
+		// pair gets the same explicit level.
 		valid, urlVar = openaiEfforts, "MIMIR_OPENAI_URL"
-		cfg.effort = map[string]string{"cubbit/mimir": "medium", "cubbit/mimir-pro": "high", "cubbit/mimir-slim": "high"}
-		// Earlier reasoning is replayed to Qwen (mimir) and GLM (mimir-pro), which keep it with these kwargs; not to
-		// DeepSeek (mimir-slim), which loops less without it.
-		cfg.replay = map[string]map[string]any{"cubbit/mimir": {"preserve_thinking": true}, "cubbit/mimir-pro": {"clear_thinking": false}}
+		cfg.effort = map[string]string{
+			"cubbit/mimir":     "medium",
+			"cubbit/mimir-pro": "high", "cubbit/mimir-duo": "high",
+			"cubbit/mimir-slim": "high", "cubbit/mimir-small": "high",
+		}
+		// Earlier reasoning is replayed to the models that keep it: mimir and the mimir-pro/mimir-duo pair. The
+		// mimir-slim/mimir-small pair gets none.
+		cfg.replay = map[string]map[string]any{
+			"cubbit/mimir":     {"preserve_thinking": true},
+			"cubbit/mimir-pro": {"clear_thinking": false},
+			"cubbit/mimir-duo": {"clear_thinking": false},
+		}
 	default:
 		return cfg, fmt.Errorf("--mimir-api %q: want anthropic or openai", cfg.mimirAPI)
 	}

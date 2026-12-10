@@ -214,6 +214,9 @@ func TestGatewayJevStreamRequest(t *testing.T) {
 	}
 	var sent map[string]any
 	_ = json.Unmarshal(got.body, &sent)
+	if sent["model"] != decideModel {
+		t.Errorf("SystemOne model %v", sent["model"])
+	}
 	q := sent["questions"].(map[string]any)["q"].(map[string]any)
 	if q["type"] != "noul" {
 		t.Errorf("question %v", q)
@@ -441,6 +444,9 @@ func TestGatewayJevSubagentRemindersDropped(t *testing.T) {
 	}
 	var sent map[string]any
 	_ = json.Unmarshal(got.body, &sent)
+	if sent["model"] != decideModel {
+		t.Errorf("SystemOne model %v", sent["model"])
+	}
 	q := sent["questions"].(map[string]any)["q"].(map[string]any)
 	if q["criteria"].(map[string]any)["true"].(map[string]any)["text"] != "does the release pass its tests?" {
 		t.Errorf("question %v", q["criteria"])

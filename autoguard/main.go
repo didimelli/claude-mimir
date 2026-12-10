@@ -485,6 +485,7 @@ func clip(s string, n int) string {
 
 func askSystemOne(cfg config, state, q string) (pYes, confidence float64, err error) {
 	body, _ := json.Marshal(map[string]any{
+		"model": "cubbit/mimir-decide",
 		"state": map[string]string{"text": state},
 		"questions": map[string]any{"q": map[string]any{
 			"type": "noul", "criteria": map[string]any{"true": map[string]string{"text": q}, "false": nil},

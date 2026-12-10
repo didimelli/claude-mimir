@@ -20,6 +20,7 @@ type fakeSystemOne struct {
 	*httptest.Server
 	mu     sync.Mutex
 	states []string
+	models []string
 }
 
 func newFakeSystemOne(t *testing.T, status int, reply string) *fakeSystemOne {
@@ -31,6 +32,7 @@ func newFakeSystemOneBy(t *testing.T, answer func(question string) (int, string)
 	f := &fakeSystemOne{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			Model string `json:"model"`
 			State struct {
 				Text string `json:"text"`
 			} `json:"state"`
@@ -48,6 +50,7 @@ func newFakeSystemOneBy(t *testing.T, answer func(question string) (int, string)
 		_ = json.Unmarshal(b, &req)
 		f.mu.Lock()
 		f.states = append(f.states, req.State.Text)
+		f.models = append(f.models, req.Model)
 		f.mu.Unlock()
 		if r.Header.Get("Authorization") != "Bearer test-key" || r.URL.Path != "/v1/systemone" {
 			w.WriteHeader(401)
@@ -190,6 +193,9 @@ func TestStateCarriesPolicyAsksAndAction(t *testing.T) {
 	calls := f.calls()
 	if len(calls) != 1 {
 		t.Fatalf("%d SystemOne calls", len(calls))
+	}
+	if f.models[0] != "cubbit/mimir-decide" {
+		t.Errorf("SystemOne model %q", f.models[0])
 	}
 	s := calls[0]
 	for _, want := range []string{"first ask: look at issue 12", "fix it in a worktree and open a PR", "Repo is PUBLIC",

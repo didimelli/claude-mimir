@@ -19,6 +19,9 @@ import (
 
 const jevModel = "cubbit/mimir-jev"
 
+// decideModel is the upstream SystemOne model. cubbit/mimir-jev is only the router's local alias for it.
+const decideModel = "cubbit/mimir-decide"
+
 var jevTimeout = 30 * time.Second
 
 // jevVerdict is the one place the decision rule lives: P(yes) >= 0.5 -> "yes"; the reply and the log share it.
@@ -192,6 +195,7 @@ func (g *gateway) serveJev(w http.ResponseWriter, r *http.Request, ri *reqInfo, 
 	}
 	_ = json.Unmarshal(src, &req)
 	call := marshal(map[string]any{
+		"model": decideModel,
 		"state": map[string]string{"text": state},
 		"questions": map[string]any{"q": map[string]any{
 			"type": "noul",
