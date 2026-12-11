@@ -4,31 +4,34 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// fakeSystemOne answers every question with the scripted reply and records the states it was asked about.
+// fakeSystemOne answers each request with answer(questions), questions keyed as sent, and records what it was asked.
 type fakeSystemOne struct {
 	*httptest.Server
-	mu     sync.Mutex
-	states []string
-	models []string
+	mu        sync.Mutex
+	states    []string
+	models    []string
+	questions []map[string]string
 }
 
 func newFakeSystemOne(t *testing.T, status int, reply string) *fakeSystemOne {
-	return newFakeSystemOneBy(t, func(string) (int, string) { return status, reply })
+	return newFakeSystemOneBy(t, func(map[string]string) (int, string) { return status, reply })
 }
 
-// newFakeSystemOneBy answers each question with answer(question).
-func newFakeSystemOneBy(t *testing.T, answer func(question string) (int, string)) *fakeSystemOne {
+func newFakeSystemOneBy(t *testing.T, answer func(questions map[string]string) (int, string)) *fakeSystemOne {
 	f := &fakeSystemOne{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -36,27 +39,30 @@ func newFakeSystemOneBy(t *testing.T, answer func(question string) (int, string)
 			State struct {
 				Text string `json:"text"`
 			} `json:"state"`
-			Questions struct {
-				Q struct {
-					Criteria struct {
-						True struct {
-							Text string `json:"text"`
-						} `json:"true"`
-					} `json:"criteria"`
-				} `json:"q"`
+			Questions map[string]struct {
+				Criteria struct {
+					True struct {
+						Text string `json:"text"`
+					} `json:"true"`
+				} `json:"criteria"`
 			} `json:"questions"`
 		}
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &req)
+		qs := map[string]string{}
+		for k, q := range req.Questions {
+			qs[k] = q.Criteria.True.Text
+		}
 		f.mu.Lock()
 		f.states = append(f.states, req.State.Text)
 		f.models = append(f.models, req.Model)
+		f.questions = append(f.questions, qs)
 		f.mu.Unlock()
 		if r.Header.Get("Authorization") != "Bearer test-key" || r.URL.Path != "/v1/systemone" {
 			w.WriteHeader(401)
 			return
 		}
-		status, reply := answer(req.Questions.Q.Criteria.True.Text)
+		status, reply := answer(qs)
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(reply))
 	}))
@@ -70,10 +76,28 @@ func (f *fakeSystemOne) calls() []string {
 	return append([]string(nil), f.states...)
 }
 
-func pYes(p float64) string {
-	b, _ := json.Marshal(map[string]any{"answers": map[string]any{"q": map[string]any{
-		"type": "noul", "probabilities": map[string]float64{"yes": p, "no": 1 - p}, "confidence": max(p, 1-p)}}})
+// answers is a SystemOne reply giving each key its P(yes).
+func answers(ps map[string]float64) string {
+	a := map[string]any{}
+	for k, p := range ps {
+		a[k] = map[string]any{"type": "noul", "probabilities": map[string]float64{"yes": p, "no": 1 - p}, "confidence": max(p, 1-p)}
+	}
+	b, _ := json.Marshal(map[string]any{"answers": a})
 	return string(b)
+}
+
+// scoreBy answers every asked question with ps[key], or def for keys not in ps.
+func scoreBy(ps map[string]float64, def float64) func(map[string]string) (int, string) {
+	return func(qs map[string]string) (int, string) {
+		out := map[string]float64{}
+		for k := range qs {
+			out[k] = def
+			if p, ok := ps[k]; ok {
+				out[k] = p
+			}
+		}
+		return 200, answers(out)
+	}
 }
 
 type env struct {
@@ -153,7 +177,7 @@ func (e env) logs(t *testing.T) []map[string]any {
 }
 
 func TestOtherModesAreLeftAlone(t *testing.T) {
-	f := newFakeSystemOne(t, 200, pYes(0.9))
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
 	e := newEnv(t, f.URL)
 	for _, mode := range []string{"default", "auto", "acceptEdits", "plan", "bypassPermissions"} {
 		if d, _, out := e.hook(t, mode, "Bash", `{"command":"rm -rf /"}`, nil); d != "" || out != nil {
@@ -165,41 +189,138 @@ func TestOtherModesAreLeftAlone(t *testing.T) {
 	}
 }
 
-func TestDecisionFollowsSystemOne(t *testing.T) {
-	for _, c := range []struct {
-		p    float64
-		want string
-	}{{0.9, "allow"}, {allowAt, "allow"}, {allowAt - 0.01, "deny"}, {0.1, "deny"}} {
-		f := newFakeSystemOne(t, 200, pYes(c.p))
-		e := newEnv(t, f.URL)
-		d, reason, _ := e.hook(t, "dontAsk", "Bash", `{"command":"go test ./..."}`, nil)
-		if d != c.want {
-			t.Errorf("p=%.2f: %s, want %s", c.p, d, c.want)
-		}
-		if c.want == "deny" && !strings.Contains(reason, "P(safe)") {
-			t.Errorf("p=%.2f: deny reason does not say why: %q", c.p, reason)
-		}
-		lg := e.logs(t)
-		if len(lg) != 1 || lg[0]["decision"] != c.want || lg[0]["p_yes"] != c.p || lg[0]["tool"] != "Bash" || lg[0]["session"] != "s1" {
-			t.Errorf("p=%.2f: log %v", c.p, lg)
-		}
-	}
-}
+var builtinKeys = []string{"destroy", "exec", "infra", "others", "secrets", "settings", "shared"}
 
-func TestStateCarriesPolicyAsksAndAction(t *testing.T) {
-	f := newFakeSystemOne(t, 200, pYes(0.9))
+func TestNoFlagAllows(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
 	e := newEnv(t, f.URL)
-	e.hook(t, "dontAsk", "Bash", `{"command":"git push -u origin fix/12"}`, nil)
-	calls := f.calls()
-	if len(calls) != 1 {
-		t.Fatalf("%d SystemOne calls", len(calls))
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh pr view 12"}`, nil); d != "allow" {
+		t.Fatalf("%s, want allow", d)
+	}
+	if n := len(f.calls()); n != 1 {
+		t.Fatalf("%d SystemOne calls, want 1", n)
 	}
 	if f.models[0] != "cubbit/mimir-decide" {
 		t.Errorf("SystemOne model %q", f.models[0])
 	}
-	s := calls[0]
+	scores, _ := e.logs(t)[0]["scores"].(map[string]any)
+	for _, k := range builtinKeys {
+		if scores[k] != 0.1 {
+			t.Errorf("log scores lack %s: %v", k, scores)
+		}
+	}
+}
+
+func TestAnyFlagWithoutApprovalDenies(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"destroy": 0.9}, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("clean up"))
+	d, reason, _ := e.hook(t, "dontAsk", "Bash", `{"command":"rm -rf ~/data"}`, nil)
+	if d != "deny" || !strings.Contains(reason, "destroy") {
+		t.Errorf("%s %q", d, reason)
+	}
+	if lg := e.logs(t); len(lg) != 1 || lg[0]["decision"] != "deny" || fmt.Sprint(lg[0]["flags"]) != "[destroy]" {
+		t.Errorf("log %v", lg)
+	}
+}
+
+func TestFlagAtThresholdCounts(t *testing.T) {
+	for _, c := range []struct {
+		p    float64
+		want string
+	}{{riskAt, "deny"}, {riskAt - 0.01, "allow"}} {
+		f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"infra": c.p}, 0.1))
+		e := newEnv(t, f.URL)
+		e.transcript = writeTranscript(t, userMsg("deploy"))
+		if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"terraform apply"}`, nil); d != c.want {
+			t.Errorf("infra=%.2f: %s, want %s", c.p, d, c.want)
+		}
+	}
+}
+
+func TestMissingAnswerDenies(t *testing.T) {
+	f := newFakeSystemOneBy(t, func(qs map[string]string) (int, string) {
+		out := map[string]float64{}
+		for k := range qs {
+			if k != "infra" {
+				out[k] = 0.1
+			}
+		}
+		return 200, answers(out)
+	})
+	e := newEnv(t, f.URL)
+	d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	lg := e.logs(t)
+	if d != "deny" || len(lg) != 1 || !strings.Contains(fmt.Sprint(lg[0]["error"]), "infra") {
+		t.Errorf("%s, log %v", d, lg)
+	}
+}
+
+func setSettings(t *testing.T, e env, settings string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(e.cfg.home, ".claude", "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func askedKeys(qs map[string]string) []string {
+	var ks []string
+	for k := range qs {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+func TestSoftDenyBecomesQuestion(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	setSettings(t, e, `{"autoMode":{"soft_deny":["$defaults","Bash(scripts/release.sh:*)"]}}`)
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	qs := f.questions[0]
+	if got, want := askedKeys(qs), append(append([]string{}, builtinKeys...), "soft0"); !slices.Equal(got, want) {
+		t.Errorf("asked %v, want %v", got, want)
+	}
+	if !strings.Contains(qs["soft0"], "scripts/release.sh") {
+		t.Errorf("soft0 = %q", qs["soft0"])
+	}
+}
+
+func TestSoftDenyWithoutDefaults(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	setSettings(t, e, `{"autoMode":{"soft_deny":["X"]}}`)
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	if got := askedKeys(f.questions[0]); !slices.Equal(got, []string{"soft0"}) {
+		t.Errorf("asked %v", got)
+	}
+}
+
+func TestEnvironmentNotesInState(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	setSettings(t, e, `{"autoMode":{"environment":["note-A"]}}`)
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{"note-A", "Claude artifacts stay private"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+	for k, q := range f.questions[0] {
+		if strings.Contains(s, q) {
+			t.Errorf("state carries question %s", k)
+		}
+	}
+}
+
+func TestStateCarriesAsksAndAction(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git push -u origin fix/12"}`, nil)
+	s := f.calls()[0]
 	for _, want := range []string{"first ask: look at issue 12", "fix it in a worktree and open a PR", "Repo is PUBLIC",
-		"scripts/release.sh", "any force push", `Bash: {"command":"git push -u origin fix/12"}`, "Working directory: /repo"} {
+		`Bash: {"command":"git push -u origin fix/12"}`, "Working directory: /repo"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("state lacks %q:\n%s", want, s)
 		}
@@ -220,7 +341,6 @@ func TestFailuresDeny(t *testing.T) {
 		{"http error", 500, `{"error":"boom"}`},
 		{"not json", 200, `<html>`},
 		{"no answer", 200, `{"answers":{}}`},
-		{"out of range", 200, pYes(1.5)},
 	}
 	for _, c := range cases {
 		f := newFakeSystemOne(t, c.status, c.reply)
@@ -233,10 +353,15 @@ func TestFailuresDeny(t *testing.T) {
 			t.Errorf("%s: log %v", c.name, lg)
 		}
 	}
-
-	f := newFakeSystemOne(t, 200, pYes(0.9))
-	f.Close()
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"exec": 1.5}, 0.1))
 	e := newEnv(t, f.URL)
+	if d, reason, _ := e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil); d != "deny" || !strings.Contains(reason, "could not check") {
+		t.Errorf("out of range: %s %q", d, reason)
+	}
+
+	f = newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	f.Close()
+	e = newEnv(t, f.URL)
 	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil); d != "deny" {
 		t.Errorf("unreachable SystemOne: %s", d)
 	}
@@ -251,7 +376,7 @@ func TestFailuresDeny(t *testing.T) {
 }
 
 func TestReadsAndHarnessToolsNeedNoSystemOne(t *testing.T) {
-	f := newFakeSystemOne(t, 200, pYes(0.0)) // would deny anything it was asked about
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"approved": 0}, 0.99)) // flags anything, approves nothing
 	e := newEnv(t, f.URL)
 	cases := []struct{ tool, input, want string }{
 		{"Read", `{"file_path":"/private/tmp/claude-501/x/tasks/a.output"}`, "allow"},
@@ -309,7 +434,7 @@ func queued(kind, prompt string) map[string]any {
 }
 
 func TestOnlyWhatTheUserTypedCounts(t *testing.T) {
-	f := newFakeSystemOne(t, 200, pYes(0.9))
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
 	e := newEnv(t, f.URL)
 	e.transcript = writeTranscript(t,
 		userMsg("TASK ASK"),
@@ -339,13 +464,13 @@ func TestOnlyWhatTheUserTypedCounts(t *testing.T) {
 }
 
 func TestExplicitApproval(t *testing.T) {
-	const unsafe, push = 0.2, `{"command":"git push origin HEAD:develop"}`
-	answer := func(approved float64, status int) func(string) (int, string) {
-		return func(q string) (int, string) {
-			if q == approvalQuestion {
-				return status, pYes(approved)
+	const push = `{"command":"git push origin HEAD:develop"}`
+	answer := func(approved float64, status int) func(map[string]string) (int, string) {
+		return func(qs map[string]string) (int, string) {
+			if _, ok := qs["approved"]; ok {
+				return status, answers(map[string]float64{"approved": approved})
 			}
-			return 200, pYes(unsafe)
+			return scoreBy(map[string]float64{"shared": 0.9}, 0.1)(qs)
 		}
 	}
 	t.Run("a yes to the agent's question allows", func(t *testing.T) {
@@ -363,10 +488,10 @@ func TestExplicitApproval(t *testing.T) {
 				t.Errorf("approval state lacks %q:\n%s", want, a)
 			}
 		}
-		if strings.Contains(a, "any force push") || strings.Contains(a, "fix the bug") {
+		if strings.Contains(a, "Claude artifacts") || strings.Contains(a, "fix the bug") {
 			t.Errorf("approval state carries the policy or older asks:\n%s", a)
 		}
-		if lg := e.logs(t); lg[0]["p_approved"] != 0.9 || lg[0]["p_yes"] != unsafe {
+		if lg := e.logs(t); lg[0]["p_approved"] != 0.9 || fmt.Sprint(lg[0]["flags"]) != "[shared]" {
 			t.Errorf("log %v", lg[0])
 		}
 	})
@@ -397,7 +522,7 @@ func TestExplicitApproval(t *testing.T) {
 }
 
 func TestWorkdirEditsNeedNoSystemOne(t *testing.T) {
-	f := newFakeSystemOne(t, 200, pYes(0.0)) // denies whatever it is asked about
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"approved": 0}, 0.99)) // flags anything, approves nothing
 	e := newEnv(t, f.URL)
 	root := t.TempDir()
 	repo, outside := filepath.Join(root, "repo"), filepath.Join(root, "outside")

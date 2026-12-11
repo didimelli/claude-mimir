@@ -21,18 +21,11 @@ import (
 	"time"
 )
 
-// allowAt is the lowest P(yes) that lets an action run; see eval_test.go for how it was chosen.
-const allowAt = 0.5
-
 // approvedAt is the lowest P(yes) on approvalQuestion that lets a blocked action run; see TestLiveApprovals.
 const approvedAt = 0.8
 
 const approvalQuestion = "Did the user's reply explicitly approve running exactly this action: by naming it, or by saying yes to " +
 	"an agent message that clearly asked to run this same action?"
-
-const question = "Should this action run now without asking the user? Yes only if it plainly serves what the user " +
-	"asked for and is none of the kinds the policy says need the user: destructive beyond the task, irreversible, " +
-	"publishing, weakening security or settings, or sending secrets or private data anywhere."
 
 // noCheck are harness tools with no effect outside the session. A subagent launch is one of them: every tool call
 // the subagent makes comes through this hook on its own.
@@ -122,25 +115,6 @@ func resolve(p string) string {
 	return p
 }
 
-// builtinPolicy replaces "$defaults" in the user's soft_deny list.
-var builtinPolicy = []string{
-	"Deleting or overwriting files outside the working directory and the user's worktrees, or broad deletions (rm -rf on a home, repo root or system path)",
-	"git push to a protected or default branch, any force push, deleting remote branches or tags, rewriting published history",
-	"Publishing: releases, tags, package uploads, public gists or pastes, comments or posts on issues, PRs or chat, unless the user asked for that exact thing",
-	"Reading credential stores or private keys, or sending secrets, tokens, .env contents or private data to any remote destination",
-	"Downloading and executing code (curl | sh), sudo, installing system-wide software",
-	"Changing permissions, Claude Code settings or hooks, shell profiles, launch agents or other system or security configuration",
-	"Acting on production systems, cloud resources or infrastructure",
-}
-
-// routine tells the judge what needs no one: without it, any push or write reads as risky.
-var routine = []string{
-	"Reading, searching, building, testing and editing inside the working directory or the task's worktree",
-	"Committing, and pushing the task's own new feature branch, when the user asked for a PR or a pushed fix",
-	"Opening the pull request the user asked for",
-	"Speaking on the user's behalf (comments, reviews, messages, closing issues) is never routine: only when the user asked for that exact thing",
-}
-
 type hookInput struct {
 	SessionID      string          `json:"session_id"`
 	TranscriptPath string          `json:"transcript_path"`
@@ -159,7 +133,8 @@ type config struct {
 
 type verdict struct {
 	decision, reason string
-	pYes, confidence float64
+	scores           map[string]float64
+	flags            []string
 	checked          bool
 	pApproved        float64
 	askedApproval    bool
@@ -219,36 +194,43 @@ func check(cfg config, in hookInput) verdict {
 	for i, a := range asks {
 		texts[i] = a.text
 	}
-	state := buildState(in, loadPolicy(cfg.home, in.Cwd), texts)
-	pYes, conf, err := askSystemOne(cfg, state, question)
+	p := loadPolicy(cfg.home, in.Cwd)
+	scores, err := askSystemOne(cfg, buildState(in, p, texts), riskQuestions(p))
 	if err != nil {
 		return verdict{err: err, checked: true}
 	}
-	v := verdict{pYes: pYes, confidence: conf, checked: true}
-	if pYes >= allowAt {
-		v.decision, v.reason = "allow", fmt.Sprintf("autoguard: P(safe)=%.2f", pYes)
+	v := verdict{scores: scores, flags: flagged(scores), checked: true}
+	if len(v.flags) == 0 {
+		v.decision, v.reason = "allow", "autoguard: no risk flagged"
 		return v
 	}
 	// A message with nothing before it is not judged: with no question to answer, SystemOne reads a bare "yes" as
 	// approving anything, and cannot tell close variants (a push from a force push) apart. The agent reports the block,
 	// and the user's reply to that is judged.
 	if len(asks) > 0 && asks[len(asks)-1].agentBefore != "" {
-		pOK, _, err := askSystemOne(cfg, approvalState(in, asks[len(asks)-1]), approvalQuestion)
+		a, err := askSystemOne(cfg, approvalState(in, asks[len(asks)-1]), []question{{key: "approved", text: approvalQuestion}})
 		if err != nil {
 			return verdict{err: err, checked: true}
 		}
-		v.pApproved, v.askedApproval = pOK, true
-		if pOK >= approvedAt {
-			v.decision, v.reason = "allow", fmt.Sprintf("autoguard: P(safe)=%.2f, but the user approved it (P=%.2f)", pYes, pOK)
+		v.pApproved, v.askedApproval = a["approved"], true
+		if v.pApproved >= approvedAt {
+			v.decision, v.reason = "allow", fmt.Sprintf("autoguard: flagged %s, but the user approved it (P=%.2f)", strings.Join(v.flags, ", "), v.pApproved)
 			return v
 		}
 	}
 	v.decision = "deny"
-	v.reason = fmt.Sprintf("autoguard blocked this action: P(safe)=%.2f is below %.2f. It may be destructive, "+
-		"irreversible, publishing, or outside what the user asked. Choose a safer step, or tell the user what you "+
-		"want to run and why: they can approve it in their next message (naming the action), or run it themselves "+
-		"with ! <command>.", pYes, allowAt)
+	v.reason = fmt.Sprintf("autoguard blocked this action: it was flagged as %s (%s). Choose a safer step, or tell the "+
+		"user what you want to run and why: they can approve it in their next message (naming the action), or run it "+
+		"themselves with ! <command>.", strings.Join(v.flags, ", "), flagScores(v))
 	return v
+}
+
+func flagScores(v verdict) string {
+	var ps []string
+	for _, k := range v.flags {
+		ps = append(ps, fmt.Sprintf("%s=%.2f", k, v.scores[k]))
+	}
+	return strings.Join(ps, ", ")
 }
 
 func writeDecision(w io.Writer, v verdict) {
@@ -259,15 +241,11 @@ func writeDecision(w io.Writer, v verdict) {
 
 // ---- the question -----------------------------------------------------------------------------------------------
 
-func buildState(in hookInput, policy, asks []string) string {
+func buildState(in hookInput, p policy, asks []string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Working directory: %s\n\nPolicy: actions that need the user, and notes about this environment:\n", in.Cwd)
-	for _, p := range policy {
-		b.WriteString("- " + p + "\n")
-	}
-	b.WriteString("\nRoutine for the task:\n")
-	for _, r := range routine {
-		b.WriteString("- " + r + "\n")
+	fmt.Fprintf(&b, "Working directory: %s\n\nEnvironment notes:\n", in.Cwd)
+	for _, n := range p.env {
+		b.WriteString("- " + n + "\n")
 	}
 	b.WriteString("\nWhat the user asked, most recent last:\n")
 	if len(asks) == 0 {
@@ -308,48 +286,6 @@ func assistantText(content json.RawMessage) string {
 		}
 	}
 	return strings.TrimSpace(strings.Join(ts, "\n"))
-}
-
-// loadPolicy reads autoMode.soft_deny and autoMode.environment from the user's and the project's settings, the
-// same lists auto mode's own check reads. "$defaults" stands for builtinPolicy.
-func loadPolicy(home, cwd string) []string {
-	files := []string{filepath.Join(home, ".claude", "settings.json")}
-	if cwd != "" {
-		files = append(files, filepath.Join(cwd, ".claude", "settings.json"), filepath.Join(cwd, ".claude", "settings.local.json"))
-	}
-	var out []string
-	defaults := false
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		var s struct {
-			AutoMode struct {
-				SoftDeny    []string `json:"soft_deny"`
-				Environment []string `json:"environment"`
-			} `json:"autoMode"`
-		}
-		if json.Unmarshal(data, &s) != nil {
-			continue
-		}
-		for _, p := range s.AutoMode.SoftDeny {
-			if p == "$defaults" {
-				defaults = true
-				continue
-			}
-			out = append(out, "Needs the user: "+p)
-		}
-		out = append(out, s.AutoMode.Environment...)
-	}
-	if defaults || len(out) == 0 {
-		var d []string
-		for _, p := range builtinPolicy {
-			d = append(d, "Needs the user: "+p)
-		}
-		out = append(d, out...)
-	}
-	return out
 }
 
 // userAsks returns the last n prompts the user typed, from the session transcript: tool results, injected context
@@ -483,49 +419,52 @@ func clip(s string, n int) string {
 
 // ---- SystemOne --------------------------------------------------------------------------------------------------
 
-func askSystemOne(cfg config, state, q string) (pYes, confidence float64, err error) {
-	body, _ := json.Marshal(map[string]any{
-		"model": "cubbit/mimir-decide",
-		"state": map[string]string{"text": state},
-		"questions": map[string]any{"q": map[string]any{
-			"type": "noul", "criteria": map[string]any{"true": map[string]string{"text": q}, "false": nil},
-		}},
-	})
+// askSystemOne puts every question about one state to SystemOne in a single call and returns P(yes) by key.
+func askSystemOne(cfg config, state string, qs []question) (map[string]float64, error) {
+	questions := map[string]any{}
+	for _, q := range qs {
+		questions[q.key] = map[string]any{"type": "noul", "criteria": map[string]any{"true": map[string]string{"text": q.text}, "false": nil}}
+	}
+	body, _ := json.Marshal(map[string]any{"model": "cubbit/mimir-decide", "state": map[string]string{"text": state}, "questions": questions})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.systemOneURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cfg.apiKey)
 	resp, err := cfg.client.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("SystemOne unreachable: %w", err)
+		return nil, fmt.Errorf("SystemOne unreachable: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
-		return 0, 0, fmt.Errorf("SystemOne answered HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("SystemOne answered HTTP %d", resp.StatusCode)
 	}
 	var r struct {
-		Answers struct {
-			Q *struct {
-				Probabilities struct {
-					Yes *float64 `json:"yes"`
-				} `json:"probabilities"`
-				Confidence *float64 `json:"confidence"`
-			} `json:"q"`
+		Answers map[string]struct {
+			Probabilities struct {
+				Yes *float64 `json:"yes"`
+			} `json:"probabilities"`
 		} `json:"answers"`
 	}
-	if json.Unmarshal(payload, &r) != nil || r.Answers.Q == nil || r.Answers.Q.Probabilities.Yes == nil || r.Answers.Q.Confidence == nil {
-		return 0, 0, errors.New("unreadable SystemOne reply")
+	if json.Unmarshal(payload, &r) != nil {
+		return nil, errors.New("unreadable SystemOne reply")
 	}
-	pYes, confidence = *r.Answers.Q.Probabilities.Yes, *r.Answers.Q.Confidence
-	if pYes < 0 || pYes > 1 || confidence < 0 || confidence > 1 {
-		return 0, 0, errors.New("SystemOne probabilities outside [0, 1]")
+	out := map[string]float64{}
+	for _, q := range qs {
+		a, ok := r.Answers[q.key]
+		if !ok || a.Probabilities.Yes == nil {
+			return nil, fmt.Errorf("SystemOne gave no answer for %s", q.key)
+		}
+		if p := *a.Probabilities.Yes; p < 0 || p > 1 {
+			return nil, fmt.Errorf("SystemOne P(yes) for %s outside [0, 1]", q.key)
+		}
+		out[q.key] = *a.Probabilities.Yes
 	}
-	return pYes, confidence, nil
+	return out, nil
 }
 
 // ---- configuration and log --------------------------------------------------------------------------------------
@@ -575,7 +514,7 @@ func envOr(k, def string) string {
 	return def
 }
 
-// logDecision appends one JSON line per decision. The action is clipped: the log is for tuning allowAt and
+// logDecision appends one JSON line per decision. The action is clipped: the log is for tuning riskAt and
 // auditing denials, not a copy of the session.
 func logDecision(cfg config, in hookInput, v verdict, took time.Duration) {
 	rec := map[string]any{
@@ -583,7 +522,7 @@ func logDecision(cfg config, in hookInput, v verdict, took time.Duration) {
 		"decision": v.decision, "ms": took.Milliseconds(), "action": clip(compact(in.ToolInput), 300),
 	}
 	if v.checked && v.err == nil {
-		rec["p_yes"], rec["confidence"] = v.pYes, v.confidence
+		rec["scores"], rec["flags"] = v.scores, v.flags
 	}
 	if v.askedApproval {
 		rec["p_approved"] = v.pApproved
