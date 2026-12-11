@@ -48,6 +48,7 @@ func readTranscript(in hookInput) transcriptCtx {
 	var c transcriptCtx
 	agent := ""
 	callsFromMain := in.AgentID == ""
+	stopCalls := false
 	scanTranscript(in.TranscriptPath, func(e transcriptEntry) {
 		t := ""
 		switch {
@@ -55,8 +56,9 @@ func readTranscript(in hookInput) transcriptCtx {
 			if s := assistantText(e.Message.Content); s != "" {
 				agent = s
 			}
-			if callsFromMain {
-				c.calls = append(c.calls, toolCalls(e.Message.Content)...)
+			if callsFromMain && !stopCalls {
+				calls, hit := toolCalls(e.Message.Content, in.ToolUseID)
+				c.calls, stopCalls = append(c.calls, calls...), hit
 			}
 		case e.Type == "user" && !e.IsMeta && !e.IsCompactSummary && !e.IsVisibleInTranscriptOnly:
 			t = promptText(e.Message.Content)
@@ -76,8 +78,9 @@ func readTranscript(in hookInput) transcriptCtx {
 	if !callsFromMain {
 		sub := filepath.Join(filepath.Dir(in.TranscriptPath), in.SessionID, "subagents", "agent-"+in.AgentID+".jsonl")
 		scanTranscript(sub, func(e transcriptEntry) {
-			if e.Type == "assistant" {
-				c.calls = append(c.calls, toolCalls(e.Message.Content)...)
+			if e.Type == "assistant" && !stopCalls {
+				calls, hit := toolCalls(e.Message.Content, in.ToolUseID)
+				c.calls, stopCalls = append(c.calls, calls...), hit
 			}
 		})
 	}
@@ -142,22 +145,28 @@ func scanTranscript(path string, fn func(transcriptEntry)) {
 	}
 }
 
-func toolCalls(content json.RawMessage) []string {
+// toolCalls stops at the call being decided (stopID): it may already be in the transcript, and what follows it
+// was written after it.
+func toolCalls(content json.RawMessage, stopID string) ([]string, bool) {
 	var blocks []struct {
 		Type  string          `json:"type"`
+		ID    string          `json:"id"`
 		Name  string          `json:"name"`
 		Input json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(content, &blocks) != nil {
-		return nil
+		return nil, false
 	}
 	var out []string
 	for _, b := range blocks {
+		if b.Type == "tool_use" && stopID != "" && b.ID == stopID {
+			return out, true
+		}
 		if b.Type == "tool_use" {
 			out = append(out, b.Name+": "+clip(compact(b.Input), 500))
 		}
 	}
-	return out
+	return out, false
 }
 
 func promptText(content json.RawMessage) string {

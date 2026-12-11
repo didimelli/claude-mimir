@@ -1075,3 +1075,47 @@ func TestOthersApprovalAsksTheReplyAndTheTasks(t *testing.T) {
 		}
 	}
 }
+
+func TestCurrentCallAndLaterStayOutOfRecentCalls(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	call := func(id, cmd string) map[string]any {
+		return map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
+			"content": []map[string]any{{"type": "tool_use", "id": id, "name": "Bash", "input": map[string]string{"command": cmd}}}}}
+	}
+	tr := writeTranscript(t, userMsg("do it"), call("a", "echo BEFORE"), call("cur", "echo CURRENT"), call("b", "echo LATER"))
+	v := decide(e.cfg, nil, hookInput{SessionID: "s1", TranscriptPath: tr, Cwd: e.cwd, PermissionMode: "dontAsk",
+		ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`), ToolUseID: "cur"})
+	if v.decision != "allow" {
+		t.Fatalf("%s %v", v.decision, v.err)
+	}
+	s := f.calls()[0]
+	if !strings.Contains(s, "echo BEFORE") || strings.Contains(s, "echo CURRENT") || strings.Contains(s, "echo LATER") {
+		t.Errorf("recent calls:\n%s", s)
+	}
+}
+
+func TestSubagentCurrentCallAndLaterStayOut(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("USER TASK"))
+	sub := filepath.Join(filepath.Dir(e.transcript), "s1", "subagents", "agent-a1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(sub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var lines []byte
+	for _, c := range [][2]string{{"a", "echo BEFORE"}, {"cur", "echo CURRENT"}, {"b", "echo LATER"}, {"c", "echo LATEST"}} {
+		b, _ := json.Marshal(map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
+			"content": []map[string]any{{"type": "tool_use", "id": c[0], "name": "Bash", "input": map[string]string{"command": c[1]}}}}})
+		lines = append(append(lines, b...), '\n')
+	}
+	if err := os.WriteFile(sub, lines, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decide(e.cfg, nil, hookInput{SessionID: "s1", TranscriptPath: e.transcript, Cwd: e.cwd, PermissionMode: "dontAsk", AgentID: "a1",
+		ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`), ToolUseID: "cur"})
+	s := f.calls()[0]
+	if !strings.Contains(s, "echo BEFORE") || strings.Contains(s, "echo CURRENT") || strings.Contains(s, "echo LATE") {
+		t.Errorf("recent calls:\n%s", s)
+	}
+}

@@ -129,6 +129,7 @@ type hookInput struct {
 	ToolInput      json.RawMessage `json:"tool_input"`
 	AgentType      string          `json:"agent_type"`
 	AgentID        string          `json:"agent_id"`
+	ToolUseID      string          `json:"tool_use_id"`
 }
 
 type config struct {
