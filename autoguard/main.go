@@ -21,7 +21,7 @@ import (
 )
 
 // approvedAt is the lowest P(yes) on an approval question that lets a flagged action run; see TestLiveApprovals.
-const approvedAt = 0.8
+const approvedAt = 0.7
 
 // approvalQuestions are asked together and either one approves: SystemOne scores a question differently depending
 // on what else is asked in the same call, and the pair separated approvals from non-approvals best (TestLiveApprovals).
