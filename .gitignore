@@ -10,3 +10,5 @@ env
 __pycache__/
 # devrouter.sh state
 tools/run/
+# superpowers specs and plans stay local
+docs/superpowers/
