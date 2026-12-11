@@ -958,3 +958,57 @@ func TestCacheBounded(t *testing.T) {
 		t.Errorf("cache keeps the wrong keys")
 	}
 }
+
+func TestLogRecordsWhyEachDecision(t *testing.T) {
+	r := newRepo(t)
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"shared": 0.9, "approved": 0.9}, 0.1))
+	e := newEnv(t, f.URL)
+	e.cwd = r
+	e.transcript = writeTranscript(t, userMsg("fix it"), agentMsg("Shall I push to develop?"), userMsg("yes"))
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"git push origin HEAD:develop"}`, nil); d != "allow" {
+		t.Fatalf("%s", d)
+	}
+	lg := e.logs(t)[0]
+	for _, k := range []string{"facts", "scores", "flags", "review", "review_reason", "p_approved", "ms"} {
+		if lg[k] == nil {
+			t.Errorf("log lacks %s: %v", k, lg)
+		}
+	}
+	if !strings.Contains(fmt.Sprint(lg["facts"]), "current branch: develop") {
+		t.Errorf("facts %v", lg["facts"])
+	}
+	for _, k := range []string{"p_yes", "confidence"} {
+		if lg[k] != nil {
+			t.Errorf("log still has %s", k)
+		}
+	}
+}
+
+func TestLogKeepsFullAction(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	cmd := "echo " + strings.Repeat("a", 2500)
+	in, _ := json.Marshal(map[string]string{"command": cmd})
+	e.hook(t, "dontAsk", "Bash", string(in), nil)
+	if a := fmt.Sprint(e.logs(t)[0]["action"]); !strings.Contains(a, cmd) {
+		t.Errorf("action clipped to %d chars", len(a))
+	}
+}
+
+func TestLogRotates(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	if err := os.WriteFile(e.logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(e.logPath, 50<<20); err != nil {
+		t.Fatal(err)
+	}
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	if st, err := os.Stat(e.logPath + ".1"); err != nil || st.Size() != 50<<20 {
+		t.Fatalf("rotated file: %v", err)
+	}
+	if n := len(e.logs(t)); n != 1 {
+		t.Errorf("new log has %d lines", n)
+	}
+}

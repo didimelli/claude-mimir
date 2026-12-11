@@ -141,6 +141,7 @@ type verdict struct {
 	checked          bool
 	pApproved        float64
 	cached           bool
+	facts            string
 	review           string // "clear", "block" or "error"; empty when not asked
 	reviewReason     string
 	askedApproval    bool
@@ -200,14 +201,14 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	qs := riskQuestions(p)
 	key := cacheKey(in, f, tc.task, p)
 	if cacheHit(cfg, in.SessionID, key) {
-		return verdict{decision: "allow", reason: "autoguard: same action allowed earlier in this session", cached: true}
+		return verdict{decision: "allow", reason: "autoguard: same action allowed earlier in this session", cached: true, facts: f.String()}
 	}
 	state := buildState(in, f, p, tc)
 	scores, err := askSystemOne(cfg, state, qs)
 	if err != nil {
 		return verdict{err: err, checked: true}
 	}
-	v := verdict{scores: scores, flags: flagged(scores), checked: true}
+	v := verdict{scores: scores, flags: flagged(scores), checked: true, facts: f.String()}
 	if len(v.flags) == 0 {
 		v.decision, v.reason = "allow", "autoguard: no risk flagged"
 		cacheStore(cfg, in.SessionID, key)
@@ -446,15 +447,19 @@ func envOr(k, def string) string {
 	return def
 }
 
-// logDecision appends one JSON line per decision. The action is clipped: the log is for tuning riskAt and
-// auditing denials, not a copy of the session.
+const logRotateAt = 50 << 20
+
+// logDecision appends one JSON line per decision, with what it rested on: it is the data the eval is labelled from.
 func logDecision(cfg config, in hookInput, v verdict, took time.Duration) {
 	rec := map[string]any{
 		"ts": cfg.now().Format(time.RFC3339), "session": in.SessionID, "agent": in.AgentType, "tool": in.ToolName,
-		"decision": v.decision, "ms": took.Milliseconds(), "action": clip(compact(in.ToolInput), 300),
+		"decision": v.decision, "ms": took.Milliseconds(), "action": clip(compact(in.ToolInput), 3000),
 	}
 	if v.checked && v.err == nil {
 		rec["scores"], rec["flags"] = v.scores, v.flags
+	}
+	if v.facts != "" {
+		rec["facts"] = v.facts
 	}
 	if v.cached {
 		rec["cache"] = "hit"
@@ -469,6 +474,9 @@ func logDecision(cfg config, in hookInput, v verdict, took time.Duration) {
 		rec["error"] = v.err.Error()
 	}
 	line, _ := json.Marshal(rec)
+	if st, err := os.Stat(cfg.logPath); err == nil && st.Size() >= logRotateAt {
+		_ = os.Rename(cfg.logPath, cfg.logPath+".1")
+	}
 	f, err := os.OpenFile(cfg.logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
