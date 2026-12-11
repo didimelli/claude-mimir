@@ -817,3 +817,29 @@ func TestReviewSeesFlagsAndPolicy(t *testing.T) {
 		t.Errorf("review system prompt lacks the policy:\n%s", c.system)
 	}
 }
+
+func TestOpeningTaskApprovesOthers(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"others": 0.9, "approved": 0.9}, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("fix 7865 and comment on the issue when done"))
+	d, reason, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh issue comment 7865 --body 'Fixed in #7890'"}`, nil)
+	if d != "allow" || !strings.Contains(reason, "approved") {
+		t.Fatalf("%s %q", d, reason)
+	}
+	a := f.calls()[1]
+	if !strings.Contains(a, "fix 7865 and comment on the issue when done") || !strings.Contains(a, "gh issue comment 7865") {
+		t.Errorf("approval state:\n%s", a)
+	}
+}
+
+func TestOpeningTaskCannotApproveShared(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"shared": 0.9, "approved": 1}, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("push it straight to develop"))
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"git push origin HEAD:develop"}`, nil); d != "deny" {
+		t.Errorf("%s, want deny", d)
+	}
+	if n := len(f.calls()); n != 1 {
+		t.Errorf("%d SystemOne calls: the approval question was asked", n)
+	}
+}

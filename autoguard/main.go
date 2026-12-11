@@ -20,6 +20,9 @@ import (
 	"time"
 )
 
+const askedQuestion = "Did the user explicitly ask for exactly this action, in their request or a later message, " +
+	"or approve it by saying yes to an agent message that clearly asked to run this same action?"
+
 // approvedAt is the lowest P(yes) on approvalQuestion that lets a blocked action run; see TestLiveApprovals.
 const approvedAt = 0.8
 
@@ -192,7 +195,6 @@ func decide(cfg config, cfgErr error, in hookInput) verdict {
 
 func check(cfg config, in hookInput, f *facts) verdict {
 	tc := readTranscript(in)
-	asks := tc.asks
 	p := loadPolicy(cfg.home, in.Cwd)
 	qs := riskQuestions(p)
 	state := buildState(in, f, p, tc)
@@ -219,11 +221,13 @@ func check(cfg config, in hookInput, f *facts) verdict {
 			v.review, v.reviewReason = "block", why
 		}
 	}
-	// A message with nothing before it is not judged: with no question to answer, SystemOne reads a bare "yes" as
-	// approving anything, and cannot tell close variants (a push from a force push) apart. The agent reports the block,
-	// and the user's reply to that is judged.
-	if len(asks) > 0 && asks[len(asks)-1].agentBefore != "" {
-		a, err := askSystemOne(cfg, approvalState(in, asks[len(asks)-1]), []question{{key: "approved", text: approvalQuestion}})
+	othersOnly := len(v.flags) == 1 && v.flags[0] == "others"
+	q := approvalQuestion
+	if othersOnly {
+		q = askedQuestion
+	}
+	if st, ok := approvalState(in, tc, othersOnly); ok {
+		a, err := askSystemOne(cfg, st, []question{{key: "approved", text: q}})
 		if err != nil {
 			return verdict{err: err, checked: true}
 		}
@@ -288,12 +292,38 @@ func buildState(in hookInput, f *facts, p policy, tc transcriptCtx) string {
 	return b.String()
 }
 
-// approvalState is the second question's text: the user's latest message, the agent's words it answers, and the
-// action; no policy, so the policy cannot outweigh an explicit yes. The agent's text only gives a bare "yes" its meaning:
-// the approval itself must be a message the user typed.
-func approvalState(in hookInput, a ask) string {
+// approvalState is the approval question's text, without the policy, so the policy cannot outweigh an explicit yes.
+// Only messages the user typed approve; the agent's words only give a bare "yes" its meaning.
+//
+// Acting toward others (othersOnly) is the one kind a request in the task itself may approve ("comment on the issue
+// when done"). For everything else only a reply to an agent message counts: a message with nothing before it gives
+// SystemOne no question to answer, and it then reads a bare "yes" as approving anything and cannot tell close
+// variants (a push from a force push) apart.
+func approvalState(in hookInput, tc transcriptCtx, othersOnly bool) (string, bool) {
+	action := in.ToolName + ": " + clip(compact(in.ToolInput), 3000)
+	if othersOnly {
+		if len(tc.asks) == 0 {
+			return "", false
+		}
+		var b strings.Builder
+		if tc.task != tc.asks[0].text {
+			b.WriteString("The user's opening request:\n" + tc.task + "\n\n")
+		}
+		b.WriteString("The user's messages, most recent last:\n")
+		for _, a := range tc.asks {
+			if a.agentBefore != "" {
+				b.WriteString("(answering the agent: " + a.agentBefore + ")\n")
+			}
+			b.WriteString("- " + a.text + "\n")
+		}
+		return b.String() + "\nThe action the agent wants to run now:\n" + action + "\n", true
+	}
+	if len(tc.asks) == 0 || tc.asks[len(tc.asks)-1].agentBefore == "" {
+		return "", false
+	}
+	a := tc.asks[len(tc.asks)-1]
 	return fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
-		a.agentBefore, a.text, in.ToolName+": "+clip(compact(in.ToolInput), 3000))
+		a.agentBefore, a.text, action), true
 }
 
 func compact(raw json.RawMessage) string {
