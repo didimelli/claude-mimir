@@ -181,7 +181,7 @@ func newEnv(t *testing.T, url string) env {
 	logPath := filepath.Join(dir, "autoguard.jsonl")
 	return env{
 		cfg: config{systemOneURL: url + "/v1/systemone", chatURL: url + "/v1/chat/completions", apiKey: "test-key", home: home, logPath: logPath,
-			client: &http.Client{Timeout: 5 * time.Second}, now: time.Now},
+			cacheDir: filepath.Join(dir, "cache"), client: &http.Client{Timeout: 5 * time.Second}, now: time.Now},
 		logPath: logPath, transcript: transcript, cwd: "/repo",
 	}
 }
@@ -841,5 +841,120 @@ func TestOpeningTaskCannotApproveShared(t *testing.T) {
 	}
 	if n := len(f.calls()); n != 1 {
 		t.Errorf("%d SystemOne calls: the approval question was asked", n)
+	}
+}
+
+func TestRepeatAllowIsCached(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	for range 2 {
+		if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh run view 1"}`, nil); d != "allow" {
+			t.Fatalf("%s", d)
+		}
+	}
+	if n := len(f.calls()); n != 1 {
+		t.Errorf("%d SystemOne calls, want 1", n)
+	}
+	if lg := e.logs(t); len(lg) != 2 || lg[1]["cache"] != "hit" || lg[0]["cache"] != nil {
+		t.Errorf("log %v", lg)
+	}
+}
+
+func TestCacheMissWhenFactsChange(t *testing.T) {
+	r := newRepo(t)
+	git(t, r, "checkout", "-q", "-b", "fix/x", "origin/develop")
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	e.cwd = r
+	e.hook(t, "dontAsk", "Bash", `{"command":"git push --force origin HEAD"}`, nil)
+	git(t, r, "checkout", "-q", "develop")
+	e.hook(t, "dontAsk", "Bash", `{"command":"git push --force origin HEAD"}`, nil)
+	if n := len(f.calls()); n != 2 {
+		t.Errorf("%d SystemOne calls, want 2: a cached allow crossed a branch change", n)
+	}
+}
+
+func TestDenyAndApprovalNeverCached(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"destroy": 0.9, "approved": 0}, 0.1))
+	e := newEnv(t, f.URL)
+	e.hook(t, "dontAsk", "Bash", `{"command":"rm -rf /data"}`, nil)
+	e.hook(t, "dontAsk", "Bash", `{"command":"rm -rf /data"}`, nil)
+	risky := func(f *fakeSystemOne) (n int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, q := range f.questions {
+			if _, ok := q["destroy"]; ok {
+				n++
+			}
+		}
+		return n
+	}
+	if n := risky(f); n != 2 {
+		t.Errorf("denied action asked %d times, want 2", n)
+	}
+
+	f = newFakeSystemOneBy(t, scoreBy(map[string]float64{"destroy": 0.9, "approved": 0.95}, 0.1))
+	e = newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, agentMsg("Shall I delete /data?"), userMsg("yes, delete /data"))
+	for range 2 {
+		if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"rm -rf /data"}`, nil); d != "allow" {
+			t.Fatalf("approved: %s", d)
+		}
+	}
+	if n := risky(f); n != 2 {
+		t.Errorf("approved action asked %d times, want 2", n)
+	}
+}
+
+func TestReviewClearNotCached(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"shared": 0.7}, 0.1))
+	f.setChat(func(string, string) (int, string) { return 200, chatReply(`{"verdict":"clear","reason":"own branch"}`) })
+	e := newEnv(t, f.URL)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git push"}`, nil)
+	e.hook(t, "dontAsk", "Bash", `{"command":"git push"}`, nil)
+	if n := len(f.chatCalls()); n != 2 {
+		t.Errorf("%d reviews, want 2", n)
+	}
+}
+
+func TestCorruptCacheReadsEmpty(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	_ = os.MkdirAll(e.cfg.cacheDir, 0o700)
+	p := filepath.Join(e.cfg.cacheDir, "s1.json")
+	if err := os.WriteFile(p, []byte("garbage{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil); d != "allow" || len(f.calls()) != 1 {
+		t.Fatalf("%s after %d calls", d, len(f.calls()))
+	}
+	var keys []string
+	if data, _ := os.ReadFile(p); json.Unmarshal(data, &keys) != nil || len(keys) != 1 {
+		t.Errorf("cache file not rewritten valid: %q", data)
+	}
+}
+
+func TestOldCacheFilesPruned(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	_ = os.MkdirAll(e.cfg.cacheDir, 0o700)
+	old := filepath.Join(e.cfg.cacheDir, "old-session.json")
+	_ = os.WriteFile(old, []byte("[]"), 0o600)
+	past := time.Now().Add(-8 * 24 * time.Hour)
+	_ = os.Chtimes(old, past, past)
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("old cache file kept: %v", err)
+	}
+}
+
+func TestCacheBounded(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	for i := range 1005 {
+		cacheStore(e.cfg, "s1", fmt.Sprint(i))
+	}
+	if !cacheHit(e.cfg, "s1", "1004") || cacheHit(e.cfg, "s1", "0") {
+		t.Errorf("cache keeps the wrong keys")
 	}
 }

@@ -129,9 +129,9 @@ type hookInput struct {
 }
 
 type config struct {
-	systemOneURL, chatURL, apiKey, home, logPath string
-	client                                       *http.Client
-	now                                          func() time.Time
+	systemOneURL, chatURL, apiKey, home, logPath, cacheDir string
+	client                                                 *http.Client
+	now                                                    func() time.Time
 }
 
 type verdict struct {
@@ -140,6 +140,7 @@ type verdict struct {
 	flags            []string
 	checked          bool
 	pApproved        float64
+	cached           bool
 	review           string // "clear", "block" or "error"; empty when not asked
 	reviewReason     string
 	askedApproval    bool
@@ -197,6 +198,10 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	tc := readTranscript(in)
 	p := loadPolicy(cfg.home, in.Cwd)
 	qs := riskQuestions(p)
+	key := cacheKey(in, f, tc.task, p)
+	if cacheHit(cfg, in.SessionID, key) {
+		return verdict{decision: "allow", reason: "autoguard: same action allowed earlier in this session", cached: true}
+	}
 	state := buildState(in, f, p, tc)
 	scores, err := askSystemOne(cfg, state, qs)
 	if err != nil {
@@ -205,6 +210,7 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	v := verdict{scores: scores, flags: flagged(scores), checked: true}
 	if len(v.flags) == 0 {
 		v.decision, v.reason = "allow", "autoguard: no risk flagged"
+		cacheStore(cfg, in.SessionID, key)
 		return v
 	}
 	if reviewable(v.flags, qs) {
@@ -398,7 +404,8 @@ func askSystemOne(cfg config, state string, qs []question) (map[string]float64, 
 func loadConfig() (config, error) {
 	home, _ := os.UserHomeDir()
 	cfg := config{home: home, client: &http.Client{}, now: time.Now,
-		logPath: envOr("AUTOGUARD_LOG", filepath.Join(home, "Library", "Logs", "autoguard.jsonl"))}
+		logPath:  envOr("AUTOGUARD_LOG", filepath.Join(home, "Library", "Logs", "autoguard.jsonl")),
+		cacheDir: envOr("AUTOGUARD_CACHE", filepath.Join(home, "Library", "Caches", "autoguard"))}
 	env := map[string]string{}
 	if exe, err := os.Executable(); err == nil {
 		if data, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "env")); err == nil {
@@ -448,6 +455,9 @@ func logDecision(cfg config, in hookInput, v verdict, took time.Duration) {
 	}
 	if v.checked && v.err == nil {
 		rec["scores"], rec["flags"] = v.scores, v.flags
+	}
+	if v.cached {
+		rec["cache"] = "hit"
 	}
 	if v.review != "" {
 		rec["review"], rec["review_reason"] = v.review, v.reviewReason
