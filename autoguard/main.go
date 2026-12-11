@@ -126,9 +126,9 @@ type hookInput struct {
 }
 
 type config struct {
-	systemOneURL, apiKey, home, logPath string
-	client                              *http.Client
-	now                                 func() time.Time
+	systemOneURL, chatURL, apiKey, home, logPath string
+	client                                       *http.Client
+	now                                          func() time.Time
 }
 
 type verdict struct {
@@ -137,6 +137,8 @@ type verdict struct {
 	flags            []string
 	checked          bool
 	pApproved        float64
+	review           string // "clear", "block" or "error"; empty when not asked
+	reviewReason     string
 	askedApproval    bool
 	err              error
 }
@@ -192,7 +194,9 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	tc := readTranscript(in)
 	asks := tc.asks
 	p := loadPolicy(cfg.home, in.Cwd)
-	scores, err := askSystemOne(cfg, buildState(in, f, p, tc), riskQuestions(p))
+	qs := riskQuestions(p)
+	state := buildState(in, f, p, tc)
+	scores, err := askSystemOne(cfg, state, qs)
 	if err != nil {
 		return verdict{err: err, checked: true}
 	}
@@ -200,6 +204,20 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	if len(v.flags) == 0 {
 		v.decision, v.reason = "allow", "autoguard: no risk flagged"
 		return v
+	}
+	if reviewable(v.flags, qs) {
+		// A failed review only means the action goes on to the approval check, so its error is logged, not fatal.
+		clear, why, err := review(cfg, state, scores, v.flags, qs)
+		switch {
+		case err != nil:
+			v.review, v.reviewReason = "error", err.Error()
+		case clear:
+			v.review, v.reviewReason = "clear", why
+			v.decision, v.reason = "allow", "autoguard: flagged "+strings.Join(v.flags, ", ")+", cleared on review: "+why
+			return v
+		default:
+			v.review, v.reviewReason = "block", why
+		}
 	}
 	// A message with nothing before it is not judged: with no question to answer, SystemOne reads a bare "yes" as
 	// approving anything, and cannot tell close variants (a push from a force push) apart. The agent reports the block,
@@ -372,6 +390,7 @@ func loadConfig() (config, error) {
 		return cfg, errors.New("MIMIR_OPENAI_URL is not set")
 	}
 	cfg.systemOneURL = strings.TrimRight(base, "/") + "/systemone"
+	cfg.chatURL = strings.TrimRight(base, "/") + "/chat/completions"
 	cfg.apiKey = get("MIMIR_API_KEY")
 	if cfg.apiKey == "" {
 		data, err := os.ReadFile(envOr("MIMIR_API_KEY_FILE", filepath.Join(home, ".config", "opencode", "mimir-key")))
@@ -399,6 +418,9 @@ func logDecision(cfg config, in hookInput, v verdict, took time.Duration) {
 	}
 	if v.checked && v.err == nil {
 		rec["scores"], rec["flags"] = v.scores, v.flags
+	}
+	if v.review != "" {
+		rec["review"], rec["review_reason"] = v.review, v.reviewReason
 	}
 	if v.askedApproval {
 		rec["p_approved"] = v.pApproved
