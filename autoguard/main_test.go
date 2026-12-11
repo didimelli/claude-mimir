@@ -577,3 +577,111 @@ func TestWorkdirEditsNeedNoSystemOne(t *testing.T) {
 		t.Errorf("edit with a working directory that holds home: %s", d)
 	}
 }
+
+func toolUse(name, input string) map[string]any {
+	return map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
+		"content": []map[string]any{{"type": "tool_use", "id": "x", "name": name, "input": json.RawMessage(input)}}}}
+}
+
+func toolResult(out string) map[string]any {
+	return userMsg([]map[string]any{{"type": "tool_result", "tool_use_id": "x", "content": out}})
+}
+
+func TestOpeningTaskKeptBeyondLastThree(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("ASK-1"), userMsg("ASK-2"), userMsg("ASK-3"), userMsg("ASK-4"), userMsg("ASK-5"))
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	s := f.calls()[0]
+	for _, want := range []string{"ASK-1", "ASK-3", "ASK-4", "ASK-5"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("state lacks %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "ASK-2") {
+		t.Errorf("state carries ASK-2:\n%s", s)
+	}
+}
+
+func TestOpeningTaskNotRepeated(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("ASK-1"), userMsg("ASK-2"))
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	if n := strings.Count(f.calls()[0], "ASK-1"); n != 1 {
+		t.Errorf("ASK-1 appears %d times:\n%s", n, f.calls()[0])
+	}
+}
+
+func TestRecentCallsBoundedAndWithoutOutputs(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	entries := []any{userMsg("do it")}
+	for i := 1; i <= 7; i++ {
+		entries = append(entries, agentMsg("NARRATION"), toolUse("Bash", fmt.Sprintf(`{"command":"echo CALL-%d"}`, i)), toolResult("SECRET-OUT"))
+	}
+	e.transcript = writeTranscript(t, entries...)
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	s := f.calls()[0]
+	for i := 3; i <= 7; i++ {
+		if !strings.Contains(s, fmt.Sprintf("CALL-%d", i)) {
+			t.Errorf("state lacks CALL-%d:\n%s", i, s)
+		}
+	}
+	if strings.Index(s, "CALL-3") > strings.Index(s, "CALL-7") {
+		t.Errorf("calls not oldest first:\n%s", s)
+	}
+	for _, not := range []string{"CALL-1", "CALL-2", "SECRET-OUT", "NARRATION"} {
+		if strings.Contains(s, not) {
+			t.Errorf("state carries %q:\n%s", not, s)
+		}
+	}
+}
+
+func TestSubagentCallsFromItsOwnTranscript(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("USER TASK"), toolUse("Agent", `{"prompt":"SUBAGENT PROMPT"}`))
+	sub := filepath.Join(filepath.Dir(e.transcript), "s1", "subagents", "agent-a1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(sub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(toolUse("Bash", `{"command":"echo sub"}`))
+	if err := os.WriteFile(sub, append(b, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := json.Marshal(map[string]any{"session_id": "s1", "transcript_path": e.transcript, "cwd": e.cwd, "agent_id": "a1",
+		"agent_type": "general-purpose", "permission_mode": "dontAsk", "tool_name": "Bash", "tool_input": json.RawMessage(`{"command":"ls"}`)})
+	run(bytes.NewReader(in), io.Discard, e.cfg, nil)
+	s := f.calls()[0]
+	if !strings.Contains(s, "echo sub") || !strings.Contains(s, "USER TASK") {
+		t.Errorf("state lacks the subagent's calls or the user's task:\n%s", s)
+	}
+	if strings.Contains(s, "SUBAGENT PROMPT") {
+		t.Errorf("state carries the main agent's calls for a subagent:\n%s", s)
+	}
+}
+
+func TestLargeTranscriptHeadAndTail(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(nil, 0.1))
+	e := newEnv(t, f.URL)
+	p := filepath.Join(t.TempDir(), "big.jsonl")
+	fh, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := func(v any) { b, _ := json.Marshal(v); _, _ = fh.Write(append(b, '\n')) }
+	line(userMsg("FIRST-ASK"))
+	filler, _ := json.Marshal(agentMsg(strings.Repeat("x", 1<<20)))
+	for i := 0; i < 18; i++ {
+		_, _ = fh.Write(append(filler, '\n'))
+	}
+	line(userMsg("LAST-ASK"))
+	_ = fh.Close()
+	e.transcript = p
+	e.hook(t, "dontAsk", "Bash", `{"command":"ls"}`, nil)
+	s := f.calls()[0]
+	if !strings.Contains(s, "FIRST-ASK") || !strings.Contains(s, "LAST-ASK") {
+		t.Errorf("state lacks the first or last ask:\n%s", clip(s, 2000))
+	}
+}

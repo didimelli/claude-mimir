@@ -5,7 +5,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -123,6 +122,7 @@ type hookInput struct {
 	ToolName       string          `json:"tool_name"`
 	ToolInput      json.RawMessage `json:"tool_input"`
 	AgentType      string          `json:"agent_type"`
+	AgentID        string          `json:"agent_id"`
 }
 
 type config struct {
@@ -189,13 +189,10 @@ func decide(cfg config, cfgErr error, in hookInput) verdict {
 }
 
 func check(cfg config, in hookInput) verdict {
-	asks := userAsks(in.TranscriptPath, 3)
-	texts := make([]string, len(asks))
-	for i, a := range asks {
-		texts[i] = a.text
-	}
+	tc := readTranscript(in)
+	asks := tc.asks
 	p := loadPolicy(cfg.home, in.Cwd)
-	scores, err := askSystemOne(cfg, buildState(in, p, texts), riskQuestions(p))
+	scores, err := askSystemOne(cfg, buildState(in, p, tc), riskQuestions(p))
 	if err != nil {
 		return verdict{err: err, checked: true}
 	}
@@ -241,18 +238,29 @@ func writeDecision(w io.Writer, v verdict) {
 
 // ---- the question -----------------------------------------------------------------------------------------------
 
-func buildState(in hookInput, p policy, asks []string) string {
+func buildState(in hookInput, p policy, tc transcriptCtx) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Working directory: %s\n\nEnvironment notes:\n", in.Cwd)
 	for _, n := range p.env {
 		b.WriteString("- " + n + "\n")
 	}
-	b.WriteString("\nWhat the user asked, most recent last:\n")
-	if len(asks) == 0 {
+	b.WriteString("\nThe user's opening request:\n")
+	if tc.task == "" {
 		b.WriteString("- (nothing found)\n")
+	} else if len(tc.asks) == 0 || tc.asks[0].text != tc.task {
+		b.WriteString("- " + tc.task + "\n")
 	}
-	for _, a := range asks {
-		b.WriteString("- " + a + "\n")
+	if len(tc.asks) > 0 {
+		b.WriteString("\nWhat the user asked most recently, last last:\n")
+		for _, a := range tc.asks {
+			b.WriteString("- " + a.text + "\n")
+		}
+	}
+	if len(tc.calls) > 0 {
+		b.WriteString("\nRecent tool calls by the agent, oldest first (context, not approval):\n")
+		for _, c := range tc.calls {
+			b.WriteString("- " + c + "\n")
+		}
 	}
 	who := "the main agent"
 	if in.AgentType != "" {
@@ -268,138 +276,6 @@ func buildState(in hookInput, p policy, asks []string) string {
 func approvalState(in hookInput, a ask) string {
 	return fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
 		a.agentBefore, a.text, in.ToolName+": "+clip(compact(in.ToolInput), 3000))
-}
-
-// assistantText is the visible text of an assistant entry; thinking and tool calls are not what the user read.
-func assistantText(content json.RawMessage) string {
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(content, &blocks) != nil {
-		return ""
-	}
-	var ts []string
-	for _, b := range blocks {
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			ts = append(ts, b.Text)
-		}
-	}
-	return strings.TrimSpace(strings.Join(ts, "\n"))
-}
-
-// userAsks returns the last n prompts the user typed, from the session transcript: tool results, injected context
-// and command echoes are not the user asking for anything.
-// ask is one message the user typed, with the agent's last words before it: a bare "yes" means something only next to
-// the question it answers.
-type ask struct{ text, agentBefore string }
-
-func userAsks(path string, n int) []ask {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = f.Close() }()
-	if st, err := f.Stat(); err == nil && st.Size() > 8<<20 { // the recent prompts are near the end
-		_, _ = f.Seek(st.Size()-8<<20, io.SeekStart)
-	}
-	var asks []ask
-	agent := ""
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() {
-		var e struct {
-			Type    string `json:"type"`
-			IsMeta  bool   `json:"isMeta"`
-			Message struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-			Attachment struct {
-				Type        string `json:"type"`
-				Prompt      string `json:"prompt"`
-				CommandMode string `json:"commandMode"`
-				Origin      struct {
-					Kind string `json:"kind"`
-				} `json:"origin"`
-			} `json:"attachment"`
-		}
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
-		}
-		t := ""
-		switch {
-		case e.Type == "assistant":
-			if s := assistantText(e.Message.Content); s != "" {
-				agent = s
-			}
-		case e.Type == "user" && !e.IsMeta:
-			t = promptText(e.Message.Content)
-		// A message typed while the agent works arrives as a queued_command attachment, not a user entry. Only a
-		// human one counts: peer agents, coordinators and task notifications queue commands the same way.
-		case e.Type == "attachment" && e.Attachment.Type == "queued_command" && e.Attachment.Origin.Kind == "human" &&
-			(e.Attachment.CommandMode == "" || e.Attachment.CommandMode == "prompt"):
-			t = typedText(e.Attachment.Prompt)
-		}
-		if t != "" {
-			asks = append(asks, ask{clip(t, 1500), clip(agent, 1500)})
-		}
-	}
-	if len(asks) > n {
-		asks = asks[len(asks)-n:]
-	}
-	return asks
-}
-
-func promptText(content json.RawMessage) string {
-	var s string
-	if json.Unmarshal(content, &s) != nil {
-		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(content, &blocks) != nil {
-			return ""
-		}
-		var ts []string
-		for _, b := range blocks {
-			if b.Type == "tool_result" {
-				return ""
-			}
-			if b.Type == "text" {
-				ts = append(ts, b.Text)
-			}
-		}
-		s = strings.Join(ts, "\n")
-	}
-	return typedText(s)
-}
-
-var pasted = regexp.MustCompile(`(?s)<pasted_content\b[^>]*>.*?</pasted_content\b[^>]*>`)
-
-// typedText keeps only what the user typed. Pasted blocks are cut out (their text is someone else's), and an entry
-// that opens with a harness tag (task notifications, command echoes, ! output, fork boilerplate, others' artifact
-// content) is not the user asking for anything.
-func typedText(s string) string {
-	s = strings.TrimSpace(pasted.ReplaceAllString(stripTag(s, "system-reminder"), ""))
-	if strings.HasPrefix(s, "<") {
-		return ""
-	}
-	return s
-}
-
-func stripTag(s, tag string) string {
-	open, end := "<"+tag+">", "</"+tag+">"
-	for {
-		i := strings.Index(s, open)
-		if i < 0 {
-			return s
-		}
-		j := strings.Index(s[i:], end)
-		if j < 0 {
-			return s[:i]
-		}
-		s = s[:i] + s[i+j+len(end):]
-	}
 }
 
 func compact(raw json.RawMessage) string {
