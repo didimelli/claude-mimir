@@ -1119,3 +1119,92 @@ func TestSubagentCurrentCallAndLaterStayOut(t *testing.T) {
 		t.Errorf("recent calls:\n%s", s)
 	}
 }
+
+func TestReviewSeesTheAgentMessageTheReplyAnswers(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"others": 0.9}, 0.1))
+	f.setChat(func(_, _ string) (int, string) { return 200, chatReply(`{"verdict":"clear","reason":"asked"}`) })
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("fix the review"), agentMsg("AGENT ASKS: may I re-request review from alice?"), userMsg("i allow those commands"))
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh pr edit 7 --add-reviewer alice"}`, nil); d != "allow" {
+		t.Fatalf("%s", d)
+	}
+	if c := f.chatCalls(); len(c) != 1 || !strings.Contains(c[0].user, "AGENT ASKS: may I re-request review from alice?") {
+		t.Errorf("review lacks the agent message the reply answers: %+v", c)
+	}
+	if strings.Contains(f.calls()[0], "AGENT ASKS") {
+		t.Errorf("risk state carries the agent message:\n%s", f.calls()[0])
+	}
+}
+
+func TestListedCommandApproval(t *testing.T) {
+	agent := "The push is blocked. Please approve:\n\n! git push origin HEAD:develop\n\nor run it yourself."
+	for _, c := range []struct {
+		name, input     string
+		yes, against    float64
+		want            string
+		wantListedAsked bool
+	}{
+		{"listed yes", `{"command":"git push origin HEAD:develop"}`, 0.85, 0.1, "allow", true},
+		{"listed yes with output piping", `{"command":"git push origin HEAD:develop 2>&1 | tail -3"}`, 0.85, 0.1, "allow", true},
+		{"listed but against", `{"command":"git push origin HEAD:develop"}`, 0.85, 0.6, "deny", true},
+		{"listed weak yes", `{"command":"git push origin HEAD:develop"}`, 0.75, 0.1, "deny", true},
+		{"not listed", `{"command":"git push --force origin HEAD:develop"}`, 0.85, 0.1, "deny", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"shared": 0.9, "said_yes": c.yes, "against": c.against, "asked": 0.1, "approved": 0.1}, 0.1))
+			e := newEnv(t, f.URL)
+			e.transcript = writeTranscript(t, userMsg("fix the bug"), agentMsg(agent), userMsg("yes"))
+			if d, _, _ := e.hook(t, "dontAsk", "Bash", c.input, nil); d != c.want {
+				t.Errorf("got %s", d)
+			}
+			f.mu.Lock()
+			asked := append([]map[string]string(nil), f.questions...)
+			f.mu.Unlock()
+			listed := false
+			for i, qs := range asked {
+				if _, ok := qs["said_yes"]; ok {
+					listed = true
+					if !strings.Contains(f.calls()[i], "word for word") {
+						t.Errorf("listed state lacks the fact:\n%s", f.calls()[i])
+					}
+				}
+			}
+			if listed != c.wantListedAsked {
+				t.Errorf("listed questions asked: %v", listed)
+			}
+		})
+	}
+}
+
+func TestSystemOneRetriesOnceOnServerError(t *testing.T) {
+	for _, fails := range []int{1, 2} {
+		n := 0
+		var mu sync.Mutex
+		f := newFakeSystemOneBy(t, func(qs map[string]string) (int, string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if n++; n <= fails {
+				return 503, "busy"
+			}
+			return scoreBy(nil, 0.1)(qs)
+		})
+		e := newEnv(t, f.URL)
+		d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"go test ./..."}`, nil)
+		if want := map[int]string{1: "allow", 2: "deny"}[fails]; d != want {
+			t.Errorf("%d failures: got %s, want %s", fails, d, want)
+		}
+	}
+}
+
+func TestUnreadableReviewIsLoggedWithItsText(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"others": 0.9}, 0.1))
+	f.setChat(func(_, _ string) (int, string) { return 200, chatReply("Sure! Here is my verdict: clear") })
+	e := newEnv(t, f.URL)
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh issue comment 1 --body hi"}`, nil); d != "deny" {
+		t.Fatalf("%s", d)
+	}
+	l := e.logs(t)
+	if r, _ := l[len(l)-1]["review_reason"].(string); !strings.Contains(r, "Sure! Here is my verdict") {
+		t.Errorf("review_reason %q lacks the reply", r)
+	}
+}

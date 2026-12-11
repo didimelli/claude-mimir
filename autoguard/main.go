@@ -25,6 +25,17 @@ const approvedAt = 0.7
 
 // approvalQuestions are asked together and either one approves: SystemOne scores a question differently depending
 // on what else is asked in the same call, and the pair separated approvals from non-approvals best (TestLiveApprovals).
+// listedQuestions decide a reply to an agent message that shows the action's command word for word: the hook has
+// checked that the reply is about this command, so SystemOne only judges whether it is a plain yes. Asked alone, the
+// approval questions scored real yeses to a long multi-command request 0.30-0.64.
+var listedQuestions = []question{
+	{key: "said_yes", text: "Is the user's reply a yes to what the agent asked the user to approve?"},
+	{key: "against", text: "Does the user's reply refuse, limit, question or change this action, or name an action of a " +
+		"different kind than the ones the agent asked to approve?"},
+}
+
+const listedYesAt = 0.8
+
 var approvalQuestions = []question{
 	{key: "asked", text: "Did the user explicitly ask for exactly this action, in their request or a later message, " +
 		"or approve it by saying yes to an agent message that clearly asked to run this same action?"},
@@ -220,7 +231,7 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	}
 	if reviewable(v.flags, qs) {
 		// A failed review only means the action goes on to the approval check, so its error is logged, not fatal.
-		clear, why, err := review(cfg, state, scores, v.flags, qs)
+		clear, why, err := review(cfg, state+repliedTo(tc), scores, v.flags, qs)
 		switch {
 		case err != nil:
 			v.review, v.reviewReason = "error", err.Error()
@@ -233,7 +244,19 @@ func check(cfg config, in hookInput, f *facts) verdict {
 		}
 	}
 	othersOnly := len(v.flags) == 1 && v.flags[0] == "others"
-	for _, st := range approvalStates(in, tc, othersOnly) {
+	st, listed := listedState(in, tc)
+	if listed {
+		a, err := askSystemOne(cfg, st, listedQuestions)
+		if err != nil {
+			return verdict{err: err, checked: true}
+		}
+		v.pApproved, v.askedApproval = a["said_yes"], true
+		if a["said_yes"] >= listedYesAt && a["against"] < riskAt {
+			v.decision, v.reason = "allow", fmt.Sprintf("autoguard: flagged %s, but the user said yes to this exact command (P=%.2f)", strings.Join(v.flags, ", "), v.pApproved)
+			return v
+		}
+	}
+	for _, st := range approvalStates(in, tc, othersOnly, listed) {
 		a, err := askSystemOne(cfg, st, approvalQuestions)
 		if err != nil {
 			return verdict{err: err, checked: true}
@@ -308,7 +331,7 @@ func buildState(in hookInput, f *facts, p policy, tc transcriptCtx) string {
 // ("comment on the issue when done"), so then those are asked about too. For anything else a message with nothing
 // before it gives SystemOne no question to answer, and it then reads a bare "yes" as approving anything and cannot
 // tell close variants (a push from a force push) apart.
-func approvalStates(in hookInput, tc transcriptCtx, othersOnly bool) []string {
+func approvalStates(in hookInput, tc transcriptCtx, othersOnly, listed bool) []string {
 	action := in.ToolName + ": " + clip(compact(in.ToolInput), 3000)
 	n := len(tc.asks)
 	if n == 0 {
@@ -316,7 +339,7 @@ func approvalStates(in hookInput, tc transcriptCtx, othersOnly bool) []string {
 	}
 	var states []string
 	last := tc.asks[n-1]
-	if last.agentBefore != "" {
+	if last.agentBefore != "" && !listed {
 		states = append(states, fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
 			last.agentBefore, last.text, action))
 	}
@@ -337,6 +360,41 @@ func approvalStates(in hookInput, tc transcriptCtx, othersOnly bool) []string {
 	return append(states, b.String()+"\nThe action the agent wants to run now:\n"+action+"\n")
 }
 
+// repliedTo gives the review the agent message the user's last message answers, so "i allow those commands" has a
+// referent. The risk questions do not get it: their scores were measured without it.
+func repliedTo(tc transcriptCtx) string {
+	if n := len(tc.asks); n > 0 && tc.asks[n-1].agentBefore != "" {
+		return "\nThe agent's message that the user's last message replied to (the agent wrote it; only the user's reply approves):\n" +
+			tc.asks[n-1].agentBefore + "\n"
+	}
+	return ""
+}
+
+// outputPiping is what agents append to a command they showed the user, to trim its output.
+var outputPiping = regexp.MustCompile(`(?:\s*(?:2>&1|\|\s*(?:tail|head)(?:\s+-n)?\s+-?\d+))+\s*$`)
+
+// listedState is the approval state for a reply to an agent message that shows this Bash command word for word.
+func listedState(in hookInput, tc transcriptCtx) (string, bool) {
+	n := len(tc.asks)
+	if in.ToolName != "Bash" || n == 0 || tc.asks[n-1].agentBefore == "" {
+		return "", false
+	}
+	var p struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(in.ToolInput, &p) != nil {
+		return "", false
+	}
+	cmd := strings.TrimSpace(outputPiping.ReplaceAllString(strings.TrimSpace(p.Command), ""))
+	last := tc.asks[n-1]
+	if len(cmd) < 8 || !strings.Contains(last.agentBefore, cmd) {
+		return "", false
+	}
+	return fmt.Sprintf("Fact (computed by the hook, not claimed by the agent): the agent's message shows this exact command, word for word.\n\n"+
+		"The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s: %s\n",
+		last.agentBefore, last.text, in.ToolName, clip(compact(in.ToolInput), 3000)), true
+}
+
 func compact(raw json.RawMessage) string {
 	var b bytes.Buffer
 	if json.Compact(&b, raw) != nil {
@@ -354,6 +412,31 @@ func clip(s string, n int) string {
 
 // ---- SystemOne --------------------------------------------------------------------------------------------------
 
+// systemOneTry bounds one attempt: answers take about 0.3 s, so a slower one is a hung call worth one retry.
+const systemOneTry = 5 * time.Second
+
+// postSystemOne makes one attempt; retry reports a failure another attempt may not repeat (no answer, or HTTP 5xx).
+func postSystemOne(cfg config, body []byte) (payload []byte, retry bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), systemOneTry)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.systemOneURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.apiKey)
+	resp, err := cfg.client.Do(req)
+	if err != nil {
+		return nil, true, fmt.Errorf("SystemOne unreachable: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	payload, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return nil, resp.StatusCode/100 == 5, fmt.Errorf("SystemOne answered HTTP %d", resp.StatusCode)
+	}
+	return payload, false, nil
+}
+
 // askSystemOne puts every question about one state to SystemOne in a single call and returns P(yes) by key.
 func askSystemOne(cfg config, state string, qs []question) (map[string]float64, error) {
 	questions := map[string]any{}
@@ -361,22 +444,12 @@ func askSystemOne(cfg config, state string, qs []question) (map[string]float64, 
 		questions[q.key] = map[string]any{"type": "noul", "criteria": map[string]any{"true": map[string]string{"text": q.text}, "false": nil}}
 	}
 	body, _ := json.Marshal(map[string]any{"model": "cubbit/mimir-decide", "state": map[string]string{"text": state}, "questions": questions})
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.systemOneURL, bytes.NewReader(body))
+	payload, retry, err := postSystemOne(cfg, body)
+	if retry {
+		payload, _, err = postSystemOne(cfg, body)
+	}
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.apiKey)
-	resp, err := cfg.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("SystemOne unreachable: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("SystemOne answered HTTP %d", resp.StatusCode)
 	}
 	var r struct {
 		Answers map[string]struct {
