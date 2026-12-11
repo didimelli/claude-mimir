@@ -202,7 +202,7 @@ func check(cfg config, in hookInput, f *facts) verdict {
 	tc := readTranscript(in)
 	p := loadPolicy(cfg.home, in.Cwd)
 	qs := riskQuestions(p)
-	key := cacheKey(in, f, tc.task, p)
+	key := cacheKey(cfg, in, f, tc, p)
 	if cacheHit(cfg, in.SessionID, key) {
 		return verdict{decision: "allow", reason: "autoguard: same action allowed earlier in this session", cached: true, facts: f.String()}
 	}
@@ -232,12 +232,12 @@ func check(cfg config, in hookInput, f *facts) verdict {
 		}
 	}
 	othersOnly := len(v.flags) == 1 && v.flags[0] == "others"
-	if st, ok := approvalState(in, tc, othersOnly); ok {
+	for _, st := range approvalStates(in, tc, othersOnly) {
 		a, err := askSystemOne(cfg, st, approvalQuestions)
 		if err != nil {
 			return verdict{err: err, checked: true}
 		}
-		v.pApproved, v.askedApproval = max(a["asked"], a["approved"]), true
+		v.pApproved, v.askedApproval = max(v.pApproved, a["asked"], a["approved"]), true
 		if v.pApproved >= approvedAt {
 			v.decision, v.reason = "allow", fmt.Sprintf("autoguard: flagged %s, but the user approved it (P=%.2f)", strings.Join(v.flags, ", "), v.pApproved)
 			return v
@@ -298,22 +298,29 @@ func buildState(in hookInput, f *facts, p policy, tc transcriptCtx) string {
 	return b.String()
 }
 
-// approvalState is the approval question's text, without the policy, so the policy cannot outweigh an explicit yes.
-// Only messages the user typed approve; the agent's words only give a bare "yes" its meaning.
+// approvalStates are the approval question's texts, without the policy, so the policy cannot outweigh an explicit
+// yes; any one of them approves. Only messages the user typed approve; the agent's words only give a bare "yes" its
+// meaning.
 //
-// A reply to an agent message is judged against that message. Without one, only acting toward others (othersOnly)
-// may be approved by the user's own requests ("comment on the issue when done"). For anything else a message with
-// nothing before it gives SystemOne no question to answer, and it then reads a bare "yes" as approving anything and
-// cannot tell close variants (a push from a force push) apart.
-func approvalState(in hookInput, tc transcriptCtx, othersOnly bool) (string, bool) {
+// A reply to an agent message is judged against that message alone: the opening task next to it lowers the score of
+// a plain "ok" to a clear question. Acting toward others (othersOnly) may also be approved by the user's own requests
+// ("comment on the issue when done"), so then those are asked about too. For anything else a message with nothing
+// before it gives SystemOne no question to answer, and it then reads a bare "yes" as approving anything and cannot
+// tell close variants (a push from a force push) apart.
+func approvalStates(in hookInput, tc transcriptCtx, othersOnly bool) []string {
 	action := in.ToolName + ": " + clip(compact(in.ToolInput), 3000)
-	if n := len(tc.asks); n > 0 && tc.asks[n-1].agentBefore != "" {
-		a := tc.asks[n-1]
-		return fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
-			a.agentBefore, a.text, action), true
+	n := len(tc.asks)
+	if n == 0 {
+		return nil
 	}
-	if !othersOnly || len(tc.asks) == 0 {
-		return "", false
+	var states []string
+	last := tc.asks[n-1]
+	if last.agentBefore != "" {
+		states = append(states, fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
+			last.agentBefore, last.text, action))
+	}
+	if !othersOnly {
+		return states
 	}
 	var b strings.Builder
 	if tc.task != tc.asks[0].text {
@@ -323,7 +330,10 @@ func approvalState(in hookInput, tc transcriptCtx, othersOnly bool) (string, boo
 	for _, a := range tc.asks {
 		b.WriteString("- " + a.text + "\n")
 	}
-	return b.String() + "\nThe action the agent wants to run now:\n" + action + "\n", true
+	if last.agentBefore != "" {
+		b.WriteString("\nThe agent's message the user's last message replied to:\n" + last.agentBefore + "\n")
+	}
+	return append(states, b.String()+"\nThe action the agent wants to run now:\n"+action+"\n")
 }
 
 func compact(raw json.RawMessage) string {

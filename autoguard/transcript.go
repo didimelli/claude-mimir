@@ -58,7 +58,7 @@ func readTranscript(in hookInput) transcriptCtx {
 			if callsFromMain {
 				c.calls = append(c.calls, toolCalls(e.Message.Content)...)
 			}
-		case e.Type == "user" && !e.IsMeta:
+		case e.Type == "user" && !e.IsMeta && !e.IsCompactSummary && !e.IsVisibleInTranscriptOnly:
 			t = promptText(e.Message.Content)
 		// A message typed while the agent works arrives as a queued_command attachment, not a user entry. Only a
 		// human one counts: peer agents, coordinators and task notifications queue commands the same way.
@@ -91,9 +91,12 @@ func readTranscript(in hookInput) transcriptCtx {
 }
 
 type transcriptEntry struct {
-	Type    string `json:"type"`
-	IsMeta  bool   `json:"isMeta"`
-	Message struct {
+	Type   string `json:"type"`
+	IsMeta bool   `json:"isMeta"`
+	// A compaction summary is a user entry the model wrote.
+	IsCompactSummary          bool `json:"isCompactSummary"`
+	IsVisibleInTranscriptOnly bool `json:"isVisibleInTranscriptOnly"`
+	Message                   struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
 	Attachment struct {

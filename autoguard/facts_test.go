@@ -158,3 +158,53 @@ func TestFactsReachTheState(t *testing.T) {
 		t.Errorf("state lacks facts:\n%s", s)
 	}
 }
+
+func TestFactsRefuseCommandsThatHideWherePushRuns(t *testing.T) {
+	dev := newRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, dev, "worktree", "add", "-q", "-b", "fix/own", wt, "origin/develop")
+	for _, cmd := range []string{
+		"git -C " + wt + " status && git push --force origin HEAD",
+		"git push --force origin HEAD; cd " + wt,
+		"{ cd " + wt + "; git push --force origin HEAD; }",
+		"GIT_DIR=" + wt + "/.git git push --force origin HEAD",
+		"git --git-dir=" + wt + "/.git push --force origin HEAD",
+		"bash -c 'cd " + wt + " && git push --force origin HEAD'",
+		"sh -c 'git push --force origin HEAD'",
+		"eval 'cd " + wt + "'; git push --force origin HEAD",
+		"echo `cd " + wt + "`; git push --force origin HEAD",
+		"x=$(cd " + wt + "); git push --force origin HEAD",
+	} {
+		if f := computeFacts(bashIn(dev, cmd)); f != nil {
+			t.Errorf("%q: facts %+v, want none", cmd, f)
+		}
+	}
+	for _, cmd := range []string{"cd " + wt + " && git push --force origin HEAD", "git -C " + wt + " push --force origin HEAD"} {
+		if f := computeFacts(bashIn(dev, cmd)); f == nil || f.own != "fix/own" {
+			t.Errorf("%q: facts %+v, want own fix/own", cmd, f)
+		}
+	}
+}
+
+func TestBranchNamedLikeRemoteIsNotOwn(t *testing.T) {
+	r := newRepo(t)
+	git(t, r, "checkout", "-q", "-b", "feat/storage-v2")
+	if f := computeFacts(bashIn(r, "git push")); f == nil || f.own != "" {
+		t.Errorf("checkout -b over a remote name: %+v", f)
+	}
+	r = newRepo(t)
+	git(t, r, "checkout", "-q", "-b", "x", "origin/develop")
+	git(t, r, "branch", "-m", "feat/storage-v2")
+	if f := computeFacts(bashIn(r, "git push")); f == nil || f.own != "" {
+		t.Errorf("renamed onto a remote name: %+v", f)
+	}
+}
+
+func TestOwnBranchStaysOwnAfterPushingIt(t *testing.T) {
+	r := newRepo(t)
+	git(t, r, "checkout", "-q", "-b", "fix/x", "origin/develop")
+	git(t, r, "push", "-q", "-u", "origin", "fix/x")
+	if f := computeFacts(bashIn(r, "git push")); f == nil || f.own != "fix/x" {
+		t.Errorf("facts %+v", f)
+	}
+}

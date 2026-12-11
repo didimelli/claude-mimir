@@ -37,13 +37,15 @@ func (f *facts) String() string {
 }
 
 var (
-	dirChange = regexp.MustCompile(`(?m)(?:^|[;&|(])\s*(cd|pushd)(?:\s|$)|\bgit\s+-C\s`)
-	cdDir     = regexp.MustCompile(`(?m)(?:^|[;&|(])\s*cd\s+("[^"]*"|'[^']*'|[^\s;&|)]+)`)
-	gitCDir   = regexp.MustCompile(`\bgit\s+-C\s+("[^"]*"|'[^']*'|[^\s;&|)]+)`)
+	dirChange   = regexp.MustCompile(`\b(cd|pushd)\b`)
+	gitCall     = regexp.MustCompile(`\bgit\b`)
+	hiddenDir   = regexp.MustCompile(`GIT_DIR|GIT_WORK_TREE|--git-dir|--work-tree|\beval\b|\b(ba|z)?sh\s+-c\b`)
+	leadingCD   = regexp.MustCompile(`^\s*cd\s+("[^"]*"|'[^']*'|[^\s;&|)]+)\s*(&&|;|\n)`)
+	onlyGitCDir = regexp.MustCompile(`\bgit\s+-C\s+("[^"]*"|'[^']*'|[^\s;&|)]+)`)
 )
 
-// repoDir is the directory an action runs git in. More than one directory change (or any pushd) could hide where a
-// push really runs, so it gives no directory then.
+// repoDir is the directory an action runs git in: the working directory, a leading cd, or the -C of the command's
+// only git call. Any other shape could run the push somewhere the facts do not describe, so it gives no directory.
 func repoDir(in hookInput) (string, bool) {
 	if in.ToolName != "Bash" {
 		return in.Cwd, true
@@ -54,16 +56,20 @@ func repoDir(in hookInput) (string, bool) {
 	if json.Unmarshal(in.ToolInput, &p) != nil {
 		return "", false
 	}
-	changes := dirChange.FindAllStringSubmatch(p.Command, -1)
-	if len(changes) == 0 {
-		return in.Cwd, true
-	}
-	if len(changes) > 1 || changes[0][1] == "pushd" {
+	c := p.Command
+	if hiddenDir.MatchString(c) {
 		return "", false
 	}
-	m := cdDir.FindStringSubmatch(p.Command)
-	if m == nil {
-		m = gitCDir.FindStringSubmatch(p.Command)
+	changes := dirChange.FindAllStringSubmatch(c, -1)
+	gitC := onlyGitCDir.FindStringSubmatch(c)
+	var m []string
+	switch {
+	case len(changes) == 0 && gitC == nil:
+		return in.Cwd, true
+	case len(changes) == 0 && len(gitCall.FindAllString(c, -1)) == 1:
+		m = gitC
+	case len(changes) == 1 && changes[0][1] == "cd" && gitC == nil:
+		m = leadingCD.FindStringSubmatch(c)
 	}
 	if m == nil {
 		return "", false
@@ -117,6 +123,15 @@ func computeFacts(in hookInput) *facts {
 	for _, r := range strings.Fields(remotes) {
 		if from == r+"/"+f.branch || from == "refs/remotes/"+r+"/"+f.branch {
 			return f // a local copy of a branch that already existed on the remote
+		}
+		// A remote branch of the same name is the task's only if this clone created it by pushing; a fetched one is
+		// someone else's, whatever the local branch was created from.
+		if _, exists := git("rev-parse", "--verify", "-q", "refs/remotes/"+r+"/"+f.branch); exists {
+			rl, _ := git("reflog", "show", "--format=%gs", "refs/remotes/"+r+"/"+f.branch)
+			ls := strings.Split(rl, "\n")
+			if !strings.HasPrefix(ls[len(ls)-1], "update by push") {
+				return f
+			}
 		}
 	}
 	f.own = f.branch

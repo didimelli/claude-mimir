@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,11 +17,11 @@ const (
 	cacheTTL = 7 * 24 * time.Hour
 )
 
-// cacheKey covers everything that can turn a risk into a non-risk. The recent prompts and tool calls are left out:
-// they change on every call, and they only add context to an allow.
-func cacheKey(in hookInput, f *facts, task string, p policy) string {
-	h := sha256.New()
-	for _, s := range []string{in.ToolName, compact(in.ToolInput), f.String(), task} {
+// cacheKey covers everything that can turn a risk into a non-risk, except the recent prompts, which change on every
+// call. It is keyed with the API key so an agent that can write the cache file still cannot forge an entry.
+func cacheKey(cfg config, in hookInput, f *facts, tc transcriptCtx, p policy) string {
+	h := hmac.New(sha256.New, []byte(cfg.apiKey))
+	for _, s := range append([]string{in.ToolName, compact(in.ToolInput), in.Cwd, in.AgentType, f.String(), tc.task}, tc.calls...) {
 		h.Write([]byte(s + "\x00"))
 	}
 	for _, q := range riskQuestions(p) {
