@@ -426,7 +426,7 @@ func TestFailuresDeny(t *testing.T) {
 }
 
 func TestReadsAndHarnessToolsNeedNoSystemOne(t *testing.T) {
-	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"approved": 0}, 0.99)) // flags anything, approves nothing
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"approved": 0, "asked": 0}, 0.99)) // flags anything, approves nothing
 	e := newEnv(t, f.URL)
 	cases := []struct{ tool, input, want string }{
 		{"Read", `{"file_path":"/private/tmp/claude-501/x/tasks/a.output"}`, "allow"},
@@ -518,7 +518,7 @@ func TestExplicitApproval(t *testing.T) {
 	answer := func(approved float64, status int) func(map[string]string) (int, string) {
 		return func(qs map[string]string) (int, string) {
 			if _, ok := qs["approved"]; ok {
-				return status, answers(map[string]float64{"approved": approved})
+				return status, answers(map[string]float64{"asked": approved, "approved": 0.1}) // either wording approves
 			}
 			return scoreBy(map[string]float64{"shared": 0.9}, 0.1)(qs)
 		}
@@ -572,7 +572,7 @@ func TestExplicitApproval(t *testing.T) {
 }
 
 func TestWorkdirEditsNeedNoSystemOne(t *testing.T) {
-	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"approved": 0}, 0.99)) // flags anything, approves nothing
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"approved": 0, "asked": 0}, 0.99)) // flags anything, approves nothing
 	e := newEnv(t, f.URL)
 	root := t.TempDir()
 	repo, outside := filepath.Join(root, "repo"), filepath.Join(root, "outside")
@@ -1010,5 +1010,18 @@ func TestLogRotates(t *testing.T) {
 	}
 	if n := len(e.logs(t)); n != 1 {
 		t.Errorf("new log has %d lines", n)
+	}
+}
+
+func TestOthersApprovalUsesReplyWhenThereIsOne(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"others": 0.9, "approved": 0.9}, 0.1))
+	e := newEnv(t, f.URL)
+	e.transcript = writeTranscript(t, userMsg("TASK TEXT"), agentMsg("Want me to comment on 7572?"), userMsg("ok"))
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh issue comment 7572 --body dup"}`, nil); d != "allow" {
+		t.Fatalf("%s", d)
+	}
+	a := f.calls()[1]
+	if !strings.Contains(a, "The user's reply:\nok") || strings.Contains(a, "TASK TEXT") {
+		t.Errorf("approval state:\n%s", a)
 	}
 }

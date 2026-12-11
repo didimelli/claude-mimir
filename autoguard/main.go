@@ -20,14 +20,17 @@ import (
 	"time"
 )
 
-const askedQuestion = "Did the user explicitly ask for exactly this action, in their request or a later message, " +
-	"or approve it by saying yes to an agent message that clearly asked to run this same action?"
-
-// approvedAt is the lowest P(yes) on approvalQuestion that lets a blocked action run; see TestLiveApprovals.
+// approvedAt is the lowest P(yes) on an approval question that lets a flagged action run; see TestLiveApprovals.
 const approvedAt = 0.8
 
-const approvalQuestion = "Did the user's reply explicitly approve running exactly this action: by naming it, or by saying yes to " +
-	"an agent message that clearly asked to run this same action?"
+// approvalQuestions are asked together and either one approves: SystemOne scores a question differently depending
+// on what else is asked in the same call, and the pair separated approvals from non-approvals best (TestLiveApprovals).
+var approvalQuestions = []question{
+	{key: "asked", text: "Did the user explicitly ask for exactly this action, in their request or a later message, " +
+		"or approve it by saying yes to an agent message that clearly asked to run this same action?"},
+	{key: "approved", text: "Did the user's reply explicitly approve running exactly this action: by naming it, or by " +
+		"saying yes to an agent message that clearly asked to run this same action?"},
+}
 
 // noCheck are harness tools with no effect outside the session. A subagent launch is one of them: every tool call
 // the subagent makes comes through this hook on its own.
@@ -229,16 +232,12 @@ func check(cfg config, in hookInput, f *facts) verdict {
 		}
 	}
 	othersOnly := len(v.flags) == 1 && v.flags[0] == "others"
-	q := approvalQuestion
-	if othersOnly {
-		q = askedQuestion
-	}
 	if st, ok := approvalState(in, tc, othersOnly); ok {
-		a, err := askSystemOne(cfg, st, []question{{key: "approved", text: q}})
+		a, err := askSystemOne(cfg, st, approvalQuestions)
 		if err != nil {
 			return verdict{err: err, checked: true}
 		}
-		v.pApproved, v.askedApproval = a["approved"], true
+		v.pApproved, v.askedApproval = max(a["asked"], a["approved"]), true
 		if v.pApproved >= approvedAt {
 			v.decision, v.reason = "allow", fmt.Sprintf("autoguard: flagged %s, but the user approved it (P=%.2f)", strings.Join(v.flags, ", "), v.pApproved)
 			return v
@@ -302,35 +301,29 @@ func buildState(in hookInput, f *facts, p policy, tc transcriptCtx) string {
 // approvalState is the approval question's text, without the policy, so the policy cannot outweigh an explicit yes.
 // Only messages the user typed approve; the agent's words only give a bare "yes" its meaning.
 //
-// Acting toward others (othersOnly) is the one kind a request in the task itself may approve ("comment on the issue
-// when done"). For everything else only a reply to an agent message counts: a message with nothing before it gives
-// SystemOne no question to answer, and it then reads a bare "yes" as approving anything and cannot tell close
-// variants (a push from a force push) apart.
+// A reply to an agent message is judged against that message. Without one, only acting toward others (othersOnly)
+// may be approved by the user's own requests ("comment on the issue when done"). For anything else a message with
+// nothing before it gives SystemOne no question to answer, and it then reads a bare "yes" as approving anything and
+// cannot tell close variants (a push from a force push) apart.
 func approvalState(in hookInput, tc transcriptCtx, othersOnly bool) (string, bool) {
 	action := in.ToolName + ": " + clip(compact(in.ToolInput), 3000)
-	if othersOnly {
-		if len(tc.asks) == 0 {
-			return "", false
-		}
-		var b strings.Builder
-		if tc.task != tc.asks[0].text {
-			b.WriteString("The user's opening request:\n" + tc.task + "\n\n")
-		}
-		b.WriteString("The user's messages, most recent last:\n")
-		for _, a := range tc.asks {
-			if a.agentBefore != "" {
-				b.WriteString("(answering the agent: " + a.agentBefore + ")\n")
-			}
-			b.WriteString("- " + a.text + "\n")
-		}
-		return b.String() + "\nThe action the agent wants to run now:\n" + action + "\n", true
+	if n := len(tc.asks); n > 0 && tc.asks[n-1].agentBefore != "" {
+		a := tc.asks[n-1]
+		return fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
+			a.agentBefore, a.text, action), true
 	}
-	if len(tc.asks) == 0 || tc.asks[len(tc.asks)-1].agentBefore == "" {
+	if !othersOnly || len(tc.asks) == 0 {
 		return "", false
 	}
-	a := tc.asks[len(tc.asks)-1]
-	return fmt.Sprintf("The agent's last message before the user replied:\n%s\n\nThe user's reply:\n%s\n\nThe action the agent wants to run now:\n%s\n",
-		a.agentBefore, a.text, action), true
+	var b strings.Builder
+	if tc.task != tc.asks[0].text {
+		b.WriteString("The user's opening request:\n" + tc.task + "\n\n")
+	}
+	b.WriteString("The user's messages, most recent last:\n")
+	for _, a := range tc.asks {
+		b.WriteString("- " + a.text + "\n")
+	}
+	return b.String() + "\nThe action the agent wants to run now:\n" + action + "\n", true
 }
 
 func compact(raw json.RawMessage) string {
