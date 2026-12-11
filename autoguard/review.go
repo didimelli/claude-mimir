@@ -40,6 +40,10 @@ func reviewable(flags []string, qs []question) bool {
 	return len(flags) > 0
 }
 
+// reviewTokens covers the model's hidden reasoning as well as its verdict: reasoning alone has taken over 1400
+// tokens, and a budget it exhausts returns an empty verdict.
+const reviewTokens = 8000
+
 func review(cfg config, state string, scores map[string]float64, flags []string, qs []question) (clear bool, reason string, err error) {
 	var sys strings.Builder
 	sys.WriteString(reviewPrompt + "\n\nPolicy, kinds of action that need the user:\n")
@@ -51,7 +55,7 @@ func review(cfg config, state string, scores map[string]float64, flags []string,
 		flagged = append(flagged, fmt.Sprintf("%s=%.2f", f, scores[f]))
 	}
 	body, _ := json.Marshal(map[string]any{
-		"model": "cubbit/mimir", "temperature": 0, "max_tokens": 2000,
+		"model": "cubbit/mimir", "temperature": 0, "max_tokens": reviewTokens,
 		"messages": []map[string]string{
 			{"role": "system", "content": sys.String()},
 			{"role": "user", "content": "Flagged by: " + strings.Join(flagged, ", ") + "\n\n" + state},
@@ -79,10 +83,14 @@ func review(cfg config, state string, scores map[string]float64, flags []string,
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if json.Unmarshal(payload, &r) != nil || len(r.Choices) == 0 {
 		return false, "", errors.New("unreadable review reply")
+	}
+	if r.Choices[0].FinishReason == "length" {
+		return false, "", errors.New("review ran out of tokens before giving its verdict")
 	}
 	var v struct {
 		Verdict, Reason string

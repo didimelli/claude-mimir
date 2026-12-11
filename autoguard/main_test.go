@@ -30,7 +30,10 @@ type fakeSystemOne struct {
 	chats []chatReq
 }
 
-type chatReq struct{ model, system, user string }
+type chatReq struct {
+	model, system, user string
+	maxTokens           float64
+}
 
 func (f *fakeSystemOne) setChat(c func(system, user string) (int, string)) {
 	f.mu.Lock()
@@ -72,13 +75,14 @@ func newFakeSystemOneBy(t *testing.T, answer func(questions map[string]string) (
 		b, _ := io.ReadAll(r.Body)
 		if r.URL.Path == "/v1/chat/completions" && r.Header.Get("Authorization") == "Bearer test-key" {
 			var c struct {
-				Model    string `json:"model"`
-				Messages []struct {
+				MaxTokens float64 `json:"max_tokens"`
+				Model     string  `json:"model"`
+				Messages  []struct {
 					Role, Content string
 				} `json:"messages"`
 			}
 			_ = json.Unmarshal(b, &c)
-			cr := chatReq{model: c.Model}
+			cr := chatReq{model: c.Model, maxTokens: c.MaxTokens}
 			for _, m := range c.Messages {
 				if m.Role == "system" {
 					cr.system = m.Content
@@ -1206,5 +1210,25 @@ func TestUnreadableReviewIsLoggedWithItsText(t *testing.T) {
 	l := e.logs(t)
 	if r, _ := l[len(l)-1]["review_reason"].(string); !strings.Contains(r, "Sure! Here is my verdict") {
 		t.Errorf("review_reason %q lacks the reply", r)
+	}
+}
+
+func TestReviewOutOfTokensIsNamedAndBudgetLeavesRoomToReason(t *testing.T) {
+	f := newFakeSystemOneBy(t, scoreBy(map[string]float64{"others": 0.9}, 0.1))
+	f.setChat(func(_, _ string) (int, string) {
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"finish_reason": "length",
+			"message": map[string]string{"role": "assistant", "content": ""}}}})
+		return 200, string(b)
+	})
+	e := newEnv(t, f.URL)
+	if d, _, _ := e.hook(t, "dontAsk", "Bash", `{"command":"gh issue comment 1 --body hi"}`, nil); d != "deny" {
+		t.Fatalf("%s", d)
+	}
+	l := e.logs(t)
+	if r, _ := l[len(l)-1]["review_reason"].(string); !strings.Contains(r, "ran out of tokens") {
+		t.Errorf("review_reason %q does not name the cause", r)
+	}
+	if c := f.chatCalls(); len(c) != 1 || c[0].maxTokens < 8000 {
+		t.Errorf("review token budget %v leaves too little room for reasoning (seen 1400+)", c)
 	}
 }
