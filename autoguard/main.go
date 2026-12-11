@@ -185,14 +185,14 @@ func decide(cfg config, cfgErr error, in hookInput) verdict {
 	case cfgErr != nil:
 		return verdict{err: cfgErr}
 	}
-	return check(cfg, in)
+	return check(cfg, in, computeFacts(in))
 }
 
-func check(cfg config, in hookInput) verdict {
+func check(cfg config, in hookInput, f *facts) verdict {
 	tc := readTranscript(in)
 	asks := tc.asks
 	p := loadPolicy(cfg.home, in.Cwd)
-	scores, err := askSystemOne(cfg, buildState(in, p, tc), riskQuestions(p))
+	scores, err := askSystemOne(cfg, buildState(in, f, p, tc), riskQuestions(p))
 	if err != nil {
 		return verdict{err: err, checked: true}
 	}
@@ -238,9 +238,9 @@ func writeDecision(w io.Writer, v verdict) {
 
 // ---- the question -----------------------------------------------------------------------------------------------
 
-func buildState(in hookInput, p policy, tc transcriptCtx) string {
+func buildState(in hookInput, f *facts, p policy, tc transcriptCtx) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Working directory: %s\n\nEnvironment notes:\n", in.Cwd)
+	fmt.Fprintf(&b, "Working directory: %s\n\nFacts about the repository (computed by the hook, not claimed by the agent):\n%s\nEnvironment notes:\n", in.Cwd, f)
 	for _, n := range p.env {
 		b.WriteString("- " + n + "\n")
 	}
