@@ -26,6 +26,7 @@ type config struct {
 	replay                                       map[string]map[string]any // openai: model -> chat_template_kwargs; listed models get earlier thinking replayed
 	runaway                                      string                    // "log" (default) or "off": measure runaway replies in the request log
 	maxReplyText                                 int                       // visible reply bytes from which a reply counts as a runaway
+	pingAfter, idleTimeout                       time.Duration             // Mimir stream keepalive; 0 means the defaults
 }
 
 type gateway struct {
@@ -54,6 +55,7 @@ type reqInfo struct {
 	sent   int64
 	fix    *fixStats
 	oai    *oaiStats
+	ka     *kaStats
 	once   sync.Once
 }
 
@@ -69,6 +71,19 @@ func (ri *reqInfo) finish() {
 			ri.rec["request_id"] = ri.reqID
 		} else {
 			ri.rec["request_id"] = nil
+		}
+		if k := ri.ka; k != nil {
+			pings, maxIdle, timedOut := k.snapshot()
+			if pings > 0 || timedOut {
+				ri.rec["keepalive_pings"] = pings
+				ri.rec["max_stream_idle_ms"] = maxIdle.Milliseconds()
+			}
+			if timedOut {
+				ri.rec["upstream_idle_timeout"] = true
+				if ri.errMsg == "" {
+					ri.errMsg = "upstream idle timeout"
+				}
+			}
 		}
 		if ri.errMsg != "" {
 			ri.rec["error"] = ri.errMsg
@@ -165,6 +180,12 @@ func newTransport() *http.Transport {
 }
 
 func newGateway(cfg config) (*gateway, error) {
+	if cfg.pingAfter <= 0 {
+		cfg.pingAfter = streamPingAfter
+	}
+	if cfg.idleTimeout <= 0 {
+		cfg.idleTimeout = streamIdleTimeout
+	}
 	g := &gateway{cfg: cfg, transport: newTransport(), log: &reqLogger{path: cfg.logPath}}
 	var err error
 	if g.anthURL, err = url.Parse(cfg.anthropic); err != nil {
@@ -279,6 +300,10 @@ func (g *gateway) modifyResponse(resp *http.Response) error {
 	if ri.route == "mimir" && isEventStream(resp.Header.Get("Content-Type")) && resp.Header.Get("Content-Encoding") == "" {
 		ri.fix = &fixStats{}
 		resp.Body = &sseFixer{rc: resp.Body, stats: ri.fix}
+		resp.Body = &countingBody{rc: resp.Body, ri: ri}
+		ri.ka = &kaStats{}
+		resp.Body = newKeepaliveBody(resp.Body, g.cfg.pingAfter, g.cfg.idleTimeout, ri.ka)
+		return nil
 	}
 	resp.Body = &countingBody{rc: resp.Body, ri: ri}
 	return nil

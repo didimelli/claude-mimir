@@ -25,6 +25,7 @@ Mimir has an Anthropic-compatible endpoint, but Claude Code can't use it as is. 
   - mid-conversation system messages folded into user turns;
   - fields Mimir rejects dropped;
   - stream repairs;
+  - keepalive pings while Mimir is silent, and a bounded upstream idle timeout;
   - an explicit reasoning effort per model;
   - earlier reasoning replayed to `mimir`, `mimir-pro` and `mimir-duo` (`openai` mode);
   - jev: `cubbit/mimir-jev` answers typed yes/no questions through Mimir `/systemone` (the last user message is the question, earlier turns the evidence) — reply is the jev JSON, verdict in the request log;
@@ -226,7 +227,7 @@ Everything comes from the environment. `deploy/run.sh` (what launchd runs) first
 - **Rollback:** restore `it-router` and `run.sh` from the latest backup directory, then restart.
 - **Logs:**
   - `~/Library/Logs/it-router.log` is the process output.
-  - `~/Library/Logs/it-router.jsonl` has one line per `/v1/messages` request: `ts` (local time, no offset) and `ts_utc` (UTC, RFC 3339), route, model, status, `upstream_host`, ttfb and total ms, message and tool counts, `orphan_tool_results`, `first_hash`, the upstream `request_id`. On the Mimir leg it also has `folded`, `dropped_fields`, `effort` and `stream_fixes`; with `openai`, also `mimir_api`, `input_tokens`, `output_tokens` (real, from Mimir), `cached_tokens` (prompt tokens Mimir read from its prefix cache), `tool_calls`, `reasoning_chunks`, `replayed_thinking` and `user_after_tool` (user messages sent right after tool results); for streamed replies also `text_chars`, `reasoning_chars`, `text_max_repeat`, `reasoning_max_repeat` and, when the reply looks like a runaway, `runaway`.
+  - `~/Library/Logs/it-router.jsonl` has one line per `/v1/messages` request: `ts` (local time, no offset) and `ts_utc` (UTC, RFC 3339), route, model, status, `upstream_host`, ttfb and total ms, message and tool counts, `orphan_tool_results`, `first_hash`, the upstream `request_id`. On the Mimir leg it also has `folded`, `dropped_fields`, `effort` and `stream_fixes`; with `openai`, also `mimir_api`, `input_tokens`, `output_tokens` (real, from Mimir), `cached_tokens` (prompt tokens Mimir read from its prefix cache), `tool_calls`, `reasoning_chunks`, `replayed_thinking` and `user_after_tool` (user messages sent right after tool results); for streamed replies also `text_chars`, `reasoning_chars`, `text_max_repeat`, `reasoning_max_repeat` and, when the reply looks like a runaway, `runaway`. A Mimir `anthropic` stream that went quiet also has `keepalive_pings` and `max_stream_idle_ms`, plus `upstream_idle_timeout` when the gateway gave up on it.
   - `error: client went away` means the client left before the response was complete.
 
 ## Runaway replies
@@ -283,6 +284,8 @@ What the Mimir leg changes, and why. Each item was found by probing Mimir with r
   - a context overflow becomes Anthropic's `prompt is too long: M tokens > N maximum`;
   - an empty `401` gets a message.
 - **Other Mimir behavior:** it sends no `ping` events, and streams carry no token usage.
+  - The gateway sends a `ping` after 5s of silence on the Mimir `anthropic` stream, so Claude Code's 120s idle watchdog does not drop a slow reasoning phase.
+  - After 5 minutes of silence it emits one `api_error` event and ends the stream. Both are counted in the request log.
 
 ## Security notes
 

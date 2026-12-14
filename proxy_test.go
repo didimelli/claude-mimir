@@ -70,9 +70,15 @@ type rig struct {
 
 func newRig(t *testing.T, mimirH, anthH http.HandlerFunc) *rig {
 	t.Helper()
+	return newRigCfg(t, config{}, mimirH, anthH)
+}
+
+func newRigCfg(t *testing.T, cfg config, mimirH, anthH http.HandlerFunc) *rig {
+	t.Helper()
 	r := &rig{anth: newFake(t, anthH), mimir: newFake(t, mimirH), logPath: filepath.Join(t.TempDir(), "log.jsonl")}
-	g, err := newGateway(config{anthropic: r.anth.URL, logPath: r.logPath,
-		prefix: []string{"cubbit/"}, mimirURL: r.mimir.URL + "/anthropic", mimirKey: "mimir-test-key"})
+	cfg.anthropic, cfg.logPath = r.anth.URL, r.logPath
+	cfg.prefix, cfg.mimirURL, cfg.mimirKey = []string{"cubbit/"}, r.mimir.URL+"/anthropic", "mimir-test-key"
+	g, err := newGateway(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,6 +218,61 @@ func TestDirectStreamingNotBuffered(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if first > 250*time.Millisecond || time.Since(t0) < 800*time.Millisecond {
 		t.Errorf("first chunk after %v, total %v: the stream was buffered", first, time.Since(t0))
+	}
+}
+
+func TestMimirStreamPingsDuringUpstreamSilence(t *testing.T) {
+	r := newRigCfg(t, config{pingAfter: 20 * time.Millisecond, idleTimeout: time.Second}, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		_, _ = w.Write([]byte(ev("message_start", `{"type":"message_start"}`)))
+		fl.Flush()
+		time.Sleep(90 * time.Millisecond)
+		_, _ = w.Write([]byte(ev("message_stop", `{"type":"message_stop"}`)))
+		fl.Flush()
+	}, nil)
+	resp, b := r.post(t, "/v1/messages", convo(false))
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	s := string(b)
+	if !strings.Contains(s, "message_start") || !strings.Contains(s, "message_stop") || !strings.Contains(s, "event: ping") {
+		t.Errorf("stream missing events:\n%s", s)
+	}
+	lg := r.logs(t)
+	if len(lg) != 1 {
+		t.Fatalf("logs %v", lg)
+	}
+	if p, _ := lg[0]["keepalive_pings"].(float64); p < 1 {
+		t.Errorf("keepalive_pings %v", lg[0]["keepalive_pings"])
+	}
+	if idle, _ := lg[0]["max_stream_idle_ms"].(float64); idle < 50 {
+		t.Errorf("max_stream_idle_ms %v", lg[0]["max_stream_idle_ms"])
+	}
+	if _, ok := lg[0]["upstream_idle_timeout"]; ok {
+		t.Errorf("unexpected timeout: %v", lg[0])
+	}
+}
+
+func TestMimirStreamIdleTimeout(t *testing.T) {
+	r := newRigCfg(t, config{pingAfter: 10 * time.Millisecond, idleTimeout: 40 * time.Millisecond}, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		_, _ = w.Write([]byte(ev("message_start", `{"type":"message_start"}`)))
+		fl.Flush()
+		time.Sleep(300 * time.Millisecond)
+	}, nil)
+	resp, b := r.post(t, "/v1/messages", convo(false))
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	s := string(b)
+	if !strings.Contains(s, "message_start") || !strings.Contains(s, "event: error\n") || !strings.Contains(s, `"type":"api_error"`) {
+		t.Errorf("missing upstream event or error event:\n%s", s)
+	}
+	lg := r.logs(t)
+	if len(lg) != 1 || lg[0]["upstream_idle_timeout"] != true || lg[0]["error"] != "upstream idle timeout" {
+		t.Errorf("log %v", lg)
 	}
 }
 
