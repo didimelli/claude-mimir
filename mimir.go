@@ -11,11 +11,13 @@ import (
 // Fields Claude Code sends that the Mimir leg does not forward:
 //   - metadata carries Anthropic account identifiers;
 //   - context_management is a Claude-only feature;
-//   - thinking and output_config are validated per Mimir model and differently for each (slim rejects effort high,
-//     mimir rejects medium, adaptive thinking alone fails on slim).
-//     A model with a configured effort (see mimirEffort) gets both set explicitly instead: left to its default,
-//     mimir-pro sometimes reasons until max_tokens and returns an empty turn.
+//   - thinking and output_config are validated per Mimir model and differently for each (adaptive thinking alone
+//     fails on slim, mimir rejects budget_tokens).
+//     A model with a configured effort gets both set explicitly instead: left to its default, mimir-pro sometimes
+//     reasons until max_tokens and returns an empty turn. With clientEffort, both are forwarded as received.
 var mimirDropFields = []string{"metadata", "context_management", "thinking", "output_config"}
+
+const clientEffort = "client"
 
 type mimirInfo struct {
 	foldStats
@@ -25,20 +27,28 @@ type mimirInfo struct {
 
 // shapeMimirBody makes a Claude Code request acceptable to Mimir's Anthropic-compatible endpoint. Only the fields
 // named above and the system entries inside messages are touched; everything else is forwarded as received.
-// A non-empty effort replaces thinking and output_config with adaptive thinking at that effort.
+// A non-empty effort replaces thinking and output_config with adaptive thinking at that effort; clientEffort keeps them.
 func shapeMimirBody(body []byte, effort string) ([]byte, mimirInfo, error) {
 	var info mimirInfo
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return nil, info, err
 	}
+	forward := effort == clientEffort
 	for _, k := range mimirDropFields {
+		if forward && (k == "thinking" || k == "output_config") {
+			continue
+		}
 		if _, ok := top[k]; ok {
 			delete(top, k)
 			info.Dropped = append(info.Dropped, k)
 		}
 	}
-	if effort != "" {
+	if forward {
+		var oc struct{ Effort string }
+		_ = json.Unmarshal(top["output_config"], &oc)
+		info.Effort = oc.Effort
+	} else if effort != "" {
 		top["thinking"] = json.RawMessage(`{"type":"adaptive"}`)
 		top["output_config"] = marshal(map[string]string{"effort": effort})
 		info.Effort = effort

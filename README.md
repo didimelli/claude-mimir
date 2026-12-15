@@ -25,7 +25,7 @@ Mimir has an Anthropic-compatible endpoint, but Claude Code can't use it as is. 
   - mid-conversation system messages folded into user turns;
   - fields Mimir rejects dropped;
   - stream repairs;
-  - an explicit reasoning effort per model;
+  - Claude Code's reasoning effort forwarded to `mimir`, `mimir-pro` and `mimir-duo`, or pinned per model;
   - earlier reasoning replayed to `mimir`, `mimir-pro` and `mimir-duo` (`openai` mode);
   - jev: `cubbit/mimir-jev` answers typed yes/no questions through Mimir `/systemone` (the last user message is the question, earlier turns the evidence) — reply is the jev JSON, verdict in the request log;
   - a local `count_tokens`;
@@ -267,11 +267,12 @@ What the Mimir leg changes, and why. Each item was found by probing Mimir with r
   - They become user messages **in place**: text only, wrapped in `<system-reminder>`, with their `tool_addition` blocks dropped.
   - No earlier message changes, so the prompt prefix stays stable.
   - An entry wedged between a `tool_use` and its `tool_result` moves after the result.
-- **Dropped fields:** `metadata` (Anthropic account identifiers), `context_management`, `thinking` and `output_config`. Effort is validated per model and differently for each (`slim` rejects `high`/`max`, `mimir` rejects `medium`, `thinking: adaptive` alone fails on `slim`).
-- **Pinned effort for `mimir-pro` and `mimir-duo`.** Left to its default, the model sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes.
-  - On a probe prompt, sending nothing gave 4 runaways in 7 runs. Adaptive thinking with effort `low` or `high` gave 0. `budget_tokens` and `thinking: disabled` made no difference.
-  - So the gateway sends `thinking: {type: adaptive}` with `output_config: {effort: high}` for `cubbit/mimir-pro` and `cubbit/mimir-duo`, which are one upstream model.
-  - `--mimir-effort model=effort` changes it (repeatable), and `--mimir-effort none` turns it off.
+- **Dropped fields:** `metadata` (Anthropic account identifiers), `context_management`, `thinking` and `output_config`. Thinking is validated per model and differently for each (`thinking: adaptive` alone fails on `slim`, `mimir` rejects `budget_tokens`).
+- **Claude Code's effort is forwarded for `mimir`, `mimir-pro` and `mimir-duo`** (`--mimir-effort model=client`, the default): their `thinking` and `output_config` go through as received, so `/effort` in Claude Code sets them. Claude Code always sends adaptive thinking with an effort (`high` unless set), and both models accept every level from `low` to `max`.
+  - On `mimir`, effort changes how long it reasons: on the probe prompt `max` reasoned about twice as long as `low` or `high`.
+  - On `mimir-pro`/`mimir-duo` (one upstream model), no difference between `low` and `max` showed in 3 runs each.
+  - Left with no effort at all, `mimir-pro` sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes (4 runaways in 7 probe runs, 0 with adaptive thinking at `low` or `high`). With Claude Code's effort forwarded, 12 runs from `low` to `max` gave none.
+  - `--mimir-effort model=<effort>` pins a level instead (repeatable), and `--mimir-effort none` drops the fields for every model.
   - On long agent contexts it reduces runaways but doesn't remove them.
 - **Stream repairs.** Mimir's SSE streams have three kinds of defect that Claude Code rejects, either silently (it retries the turn without streaming, paying twice) or as "The response stream was malformed" with a lost tool call. The gateway fixes them and counts each fix in `stream_fixes`.
   - **Reasoning and stop reason:** `thinking_delta` events arrive inside `text` blocks, so they are dropped. `stop_reason` is `end_turn` even when a `tool_use` was streamed, so it is corrected to `tool_use`.

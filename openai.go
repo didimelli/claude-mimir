@@ -18,10 +18,9 @@ import (
 	"strings"
 )
 
-// Reasoning efforts each API accepts. /anthropic validates them per model (slim rejects high and max, mimir rejects
-// medium); /v1 accepts every value on every model.
+// Reasoning efforts each API accepts. /anthropic validates thinking per model; /v1 accepts every value on every model.
 var (
-	anthropicEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+	anthropicEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true, clientEffort: true}
 	openaiEfforts    = map[string]bool{"none": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
 )
 
