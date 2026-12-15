@@ -478,7 +478,7 @@ func TestClaudeStreamIsNeverTouched(t *testing.T) {
 
 func TestGatewaySendsConfiguredEffortPerModel(t *testing.T) {
 	r := newRig(t, nil, nil)
-	r.g.cfg.effort = map[string]string{"cubbit/mimir-pro": "high"}
+	r.g.cfg.effort = map[string]string{"cubbit/mimir-pro": "high", "cubbit/mimir": clientEffort}
 	post := func(model string) (map[string]json.RawMessage, map[string]any) {
 		body := strings.Replace(string(convo(true)), "cubbit/mimir-pro", model, 1)
 		r.post(t, "/v1/messages?beta=true", []byte(body))
@@ -488,6 +488,10 @@ func TestGatewaySendsConfiguredEffortPerModel(t *testing.T) {
 	top, lg := post("cubbit/mimir-pro")
 	if string(top["thinking"]) != `{"type":"adaptive"}` || string(top["output_config"]) != `{"effort":"high"}` || lg["effort"] != "high" {
 		t.Errorf("pro: thinking %s output_config %s log %v", top["thinking"], top["output_config"], lg["effort"])
+	}
+	top, lg = post("cubbit/mimir")
+	if string(top["thinking"]) != `{"type":"adaptive"}` || string(top["output_config"]) != `{"effort":"high"}` || lg["effort"] != "high" {
+		t.Errorf("mimir: thinking %s output_config %s log %v", top["thinking"], top["output_config"], lg["effort"])
 	}
 	top, lg = post("cubbit/mimir-slim")
 	if _, ok := top["thinking"]; ok || lg["effort"] != nil {
@@ -505,7 +509,7 @@ func TestParseConfigMimirEffort(t *testing.T) {
 		}
 	}
 	cfg, err := parseConfig(nil, env(nil))
-	if err != nil || cfg.effort["cubbit/mimir-pro"] != "high" || cfg.effort["cubbit/mimir-duo"] != "high" {
+	if err != nil || cfg.effort["cubbit/mimir-pro"] != clientEffort || cfg.effort["cubbit/mimir-duo"] != clientEffort || cfg.effort["cubbit/mimir"] != clientEffort {
 		t.Fatalf("default: %v %v", cfg.effort, err)
 	}
 	cfg, _ = parseConfig([]string{"--mimir-effort", "cubbit/mimir-pro=low", "--mimir-effort", "cubbit/mimir=high"}, env(nil))

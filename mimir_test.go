@@ -160,6 +160,25 @@ func TestShapeMimirBodyPinsEffort(t *testing.T) {
 	}
 }
 
+func TestShapeMimirBodyForwardsClientEffort(t *testing.T) {
+	in := strings.Replace(sampleBody, `"effort":"high"`, `"effort":"xhigh"`, 1)
+	out, info, err := shapeMimirBody([]byte(in), clientEffort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := topOf(t, out)
+	if string(top["thinking"]) != `{"type":"adaptive","display":"omitted"}` || string(top["output_config"]) != `{"effort":"xhigh"}` || info.Effort != "xhigh" {
+		t.Errorf("thinking %s output_config %s effort %q", top["thinking"], top["output_config"], info.Effort)
+	}
+	if _, ok := top["metadata"]; ok {
+		t.Errorf("metadata forwarded")
+	}
+	out, info, _ = shapeMimirBody([]byte(`{"model":"cubbit/mimir","messages":[]}`), clientEffort)
+	if top := topOf(t, out); top["thinking"] != nil || top["output_config"] != nil || info.Effort != "" {
+		t.Errorf("fields invented: %v %q", top, info.Effort)
+	}
+}
+
 func TestShapeMimirBodyWithoutEffortDropsReasoningFields(t *testing.T) {
 	out, info, _ := shapeMimirBody([]byte(sampleBody), "")
 	top := topOf(t, out)

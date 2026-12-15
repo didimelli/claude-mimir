@@ -41,7 +41,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	fs.StringVar(&cfg.mimirAPI, "mimir-api", api, "which Mimir API to talk to: anthropic (/anthropic, passthrough) or openai (/v1, translated) (default $MIMIR_API or anthropic)")
 	fs.StringVar(&cfg.mimirURL, "mimir-url", "", "Mimir endpoint for the chosen API (default $MIMIR_ANTHROPIC_URL or $MIMIR_OPENAI_URL)")
-	fs.Var(&efforts, "mimir-effort", "model=effort, the reasoning effort sent to Mimir (repeatable; 'none' alone sends nothing; default cubbit/mimir-pro=high and cubbit/mimir-duo=high on anthropic; on openai cubbit/mimir=medium, cubbit/mimir-pro=high, cubbit/mimir-duo=high, cubbit/mimir-slim=high, cubbit/mimir-small=high)")
+	fs.Var(&efforts, "mimir-effort", "model=effort, the reasoning effort sent to Mimir (repeatable; 'none' alone sends nothing; 'client' forwards Claude Code's own on anthropic; default cubbit/mimir, cubbit/mimir-pro and cubbit/mimir-duo =client on anthropic; on openai cubbit/mimir=medium, cubbit/mimir-pro=high, cubbit/mimir-duo=high, cubbit/mimir-slim=high, cubbit/mimir-small=high)")
 	maxText := 24 << 10
 	if v := getenv("IT_MAX_REPLY_TEXT"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -72,8 +72,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		cfg.prefix = []string{"cubbit/"}
 	}
 	valid, urlVar := anthropicEfforts, "MIMIR_ANTHROPIC_URL"
-	// mimir-pro and mimir-duo are one upstream model, so both get the pinned effort.
-	cfg.effort = map[string]string{"cubbit/mimir-pro": "high", "cubbit/mimir-duo": "high"}
+	cfg.effort = map[string]string{"cubbit/mimir": clientEffort, "cubbit/mimir-pro": clientEffort, "cubbit/mimir-duo": clientEffort}
 	switch cfg.mimirAPI {
 	case "anthropic":
 	case "openai":

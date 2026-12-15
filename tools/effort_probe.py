@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure how much Mimir Pro reasons under different reasoning controls, straight against Mimir's /anthropic endpoint.
 
-Usage: MIMIR_API_KEY=... MIMIR_ANTHROPIC_URL=... [PROBE_URL=...] [PROBE_MODEL=cubbit/mimir-pro] effort_probe.py OUT.jsonl RUNS VARIANT...   (variants: none, disabled, low, medium, high, budget2k, budget8k)
+Usage: MIMIR_API_KEY=... MIMIR_ANTHROPIC_URL=... [PROBE_URL=...] [PROBE_MODEL=cubbit/mimir-pro] effort_probe.py OUT.jsonl RUNS VARIANT...   (variants: none, disabled, low, medium, high, max, budget2k, budget8k)
 Writes one JSON line per run: variant, seconds, thinking events/chars (any block), text chars, tool calls, stop reason, status.
 """
 import concurrent.futures as cf
@@ -27,6 +27,7 @@ VARIANTS = {
     "low": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}},
     "medium": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}},
     "high": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+    "max": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}},
     "budget2k": {"thinking": {"type": "enabled", "budget_tokens": 2000}},
     "budget8k": {"thinking": {"type": "enabled", "budget_tokens": 8000}},
 }
