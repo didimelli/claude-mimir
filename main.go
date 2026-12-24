@@ -22,7 +22,8 @@ func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 // parseConfig reads the command line and the environment: MIMIR_API_KEY, MIMIR_API (anthropic or openai), and the
-// endpoint of the chosen API, MIMIR_ANTHROPIC_URL or MIMIR_OPENAI_URL (--mimir-url overrides it).
+// endpoint of the chosen API, MIMIR_ANTHROPIC_URL or MIMIR_V1_URL (--mimir-url overrides it; MIMIR_OPENAI_URL is
+// still accepted as the old name of MIMIR_V1_URL).
 func parseConfig(args []string, getenv func(string) string) (config, error) {
 	var cfg config
 	var prefixes multiFlag
@@ -40,7 +41,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		api = "anthropic"
 	}
 	fs.StringVar(&cfg.mimirAPI, "mimir-api", api, "which Mimir API to talk to: anthropic (/anthropic, passthrough) or openai (/v1, translated) (default $MIMIR_API or anthropic)")
-	fs.StringVar(&cfg.mimirURL, "mimir-url", "", "Mimir endpoint for the chosen API (default $MIMIR_ANTHROPIC_URL or $MIMIR_OPENAI_URL)")
+	fs.StringVar(&cfg.mimirURL, "mimir-url", "", "Mimir endpoint for the chosen API (default $MIMIR_ANTHROPIC_URL or $MIMIR_V1_URL)")
 	fs.Var(&efforts, "mimir-effort", "model=effort, the reasoning effort sent to Mimir (repeatable; 'none' alone sends nothing; 'client' forwards Claude Code's own on anthropic; default cubbit/mimir, cubbit/mimir-pro and cubbit/mimir-duo =client on anthropic; on openai cubbit/mimir=medium, cubbit/mimir-pro=high, cubbit/mimir-duo=high, cubbit/mimir-slim=high, cubbit/mimir-small=high)")
 	maxText := 24 << 10
 	if v := getenv("IT_MAX_REPLY_TEXT"); v != "" {
@@ -71,6 +72,11 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if len(cfg.prefix) == 0 {
 		cfg.prefix = []string{"cubbit/"}
 	}
+	v1URL := getenv("MIMIR_V1_URL")
+	if v1URL == "" {
+		v1URL = getenv("MIMIR_OPENAI_URL")
+	}
+	cfg.mimirV1URL = strings.TrimRight(v1URL, "/")
 	valid, urlVar := anthropicEfforts, "MIMIR_ANTHROPIC_URL"
 	cfg.effort = map[string]string{"cubbit/mimir": clientEffort, "cubbit/mimir-pro": clientEffort, "cubbit/mimir-duo": clientEffort}
 	switch cfg.mimirAPI {
@@ -78,7 +84,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	case "openai":
 		// The aliases are one upstream model each: mimir-pro is mimir-duo, and mimir-small is mimir-slim, so each
 		// pair gets the same explicit level.
-		valid, urlVar = openaiEfforts, "MIMIR_OPENAI_URL"
+		valid, urlVar = openaiEfforts, "MIMIR_V1_URL"
 		cfg.effort = map[string]string{
 			"cubbit/mimir":     "medium",
 			"cubbit/mimir-pro": "high", "cubbit/mimir-duo": "high",
@@ -96,6 +102,9 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	if cfg.mimirURL == "" {
 		cfg.mimirURL = getenv(urlVar)
+		if cfg.mimirURL == "" && urlVar == "MIMIR_V1_URL" {
+			cfg.mimirURL = getenv("MIMIR_OPENAI_URL")
+		}
 	}
 	for _, e := range efforts {
 		if e == "none" {

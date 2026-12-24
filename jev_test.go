@@ -260,17 +260,38 @@ func TestGatewayJevNonStreamRequest(t *testing.T) {
 	}
 }
 
-func TestGatewayJevAnthropicModeRefused(t *testing.T) {
-	var called atomic.Bool
-	r := newOpenAIRigWith(t, func(w http.ResponseWriter, _ *http.Request) {
-		called.Store(true)
-	}, func(c *config) { c.mimirAPI = "anthropic" })
+func TestGatewayJevAnthropicMode(t *testing.T) {
+	r := newRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(systemOneAnswer))
+	}, nil)
+	r.g.cfg.mimirV1URL = r.mimir.URL + "/v1"
 	resp, b := r.post(t, "/v1/messages", jevConvo(false))
-	if resp.StatusCode != 400 || !strings.Contains(string(b), "mimir-jev") || !strings.Contains(string(b), "openai") {
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+	m := jevText(t, b)
+	line := jevText(t, []byte(m["content"].([]any)[0].(map[string]any)["text"].(string)))
+	if line["verdict"] != "no" {
+		t.Errorf("line %v", line)
+	}
+	got := r.mimir.last(t)
+	if got.path != "/v1/systemone" || got.header.Get("Authorization") != "Bearer mimir-test-key" {
+		t.Fatalf("upstream request %s %v", got.path, got.header)
+	}
+}
+
+func TestGatewayJevNeedsV1URL(t *testing.T) {
+	var called atomic.Bool
+	r := newRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		called.Store(true)
+	}, nil)
+	resp, b := r.post(t, "/v1/messages", jevConvo(false))
+	if resp.StatusCode != 400 || !strings.Contains(string(b), "mimir-jev") || !strings.Contains(string(b), "MIMIR_V1_URL") {
 		t.Fatalf("%d %s", resp.StatusCode, b)
 	}
 	if called.Load() {
-		t.Error("the upstream was reached in anthropic mode")
+		t.Error("the upstream was reached without MIMIR_V1_URL")
 	}
 }
 

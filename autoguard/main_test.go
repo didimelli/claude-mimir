@@ -154,6 +154,27 @@ func scoreBy(ps map[string]float64, def float64) func(map[string]string) (int, s
 	}
 }
 
+func TestLoadConfigV1URL(t *testing.T) {
+	t.Setenv("MIMIR_API_KEY", "test-key")
+	t.Setenv("AUTOGUARD_LOG", filepath.Join(t.TempDir(), "log.jsonl"))
+	t.Setenv("AUTOGUARD_CACHE", filepath.Join(t.TempDir(), "cache"))
+	t.Setenv("MIMIR_V1_URL", "https://m.example/v1/")
+	t.Setenv("MIMIR_OPENAI_URL", "https://old.example/v1/")
+	cfg, err := loadConfig()
+	if err != nil || cfg.systemOneURL != "https://m.example/v1/systemone" || cfg.chatURL != "https://m.example/v1/chat/completions" {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	t.Setenv("MIMIR_V1_URL", "")
+	cfg, err = loadConfig()
+	if err != nil || cfg.systemOneURL != "https://old.example/v1/systemone" || cfg.chatURL != "https://old.example/v1/chat/completions" {
+		t.Fatalf("old MIMIR_OPENAI_URL: %+v %v", cfg, err)
+	}
+	t.Setenv("MIMIR_OPENAI_URL", "")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "MIMIR_V1_URL") {
+		t.Fatalf("missing URL: %v", err)
+	}
+}
+
 type env struct {
 	cfg        config
 	logPath    string

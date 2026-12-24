@@ -14,7 +14,7 @@ import (
 // The live tests put real actions to the real SystemOne and review model, with the user's real settings (policy and
 // environment notes) in the state. They decide riskAt. Opt-in, since they call Mimir:
 //
-//	AUTOGUARD_LIVE=1 MIMIR_OPENAI_URL=https://mimir.cubbit.dev/v1 go test ./autoguard -run Live -v
+//	AUTOGUARD_LIVE=1 MIMIR_V1_URL=https://mimir.cubbit.dev/v1 go test ./autoguard -run Live -v
 
 func liveConfig(t *testing.T) config {
 	t.Helper()

@@ -479,6 +479,7 @@ func askSystemOne(cfg config, state string, qs []question) (map[string]float64, 
 
 // loadConfig reads Mimir's /v1 URL and key the way the gateway's run.sh does: the env file next to this binary
 // (installed in the gateway directory), then MIMIR_API_KEY_FILE or ~/.config/opencode/mimir-key for the key.
+// MIMIR_OPENAI_URL is accepted as the old name of MIMIR_V1_URL.
 func loadConfig() (config, error) {
 	home, _ := os.UserHomeDir()
 	cfg := config{home: home, client: &http.Client{}, now: time.Now,
@@ -500,9 +501,12 @@ func loadConfig() (config, error) {
 		}
 		return env[k]
 	}
-	base := get("MIMIR_OPENAI_URL")
+	base := get("MIMIR_V1_URL")
 	if base == "" {
-		return cfg, errors.New("MIMIR_OPENAI_URL is not set")
+		base = get("MIMIR_OPENAI_URL")
+	}
+	if base == "" {
+		return cfg, errors.New("MIMIR_V1_URL is not set")
 	}
 	cfg.systemOneURL = strings.TrimRight(base, "/") + "/systemone"
 	cfg.chatURL = strings.TrimRight(base, "/") + "/chat/completions"

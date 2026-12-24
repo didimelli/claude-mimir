@@ -20,6 +20,7 @@ import (
 type config struct {
 	host, anthropic, logPath, mimirURL, mimirKey string
 	mimirAPI                                     string // "anthropic" (mimirURL is Mimir's /anthropic) or "openai" (mimirURL is its /v1)
+	mimirV1URL                                   string // Mimir's /v1 base for jev in anthropic mode (MIMIR_V1_URL, old MIMIR_OPENAI_URL)
 	port                                         int
 	prefix                                       []string
 	effort                                       map[string]string         // request model -> reasoning effort sent to Mimir

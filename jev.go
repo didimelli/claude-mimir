@@ -174,9 +174,13 @@ func jevReply(model string, pYes, pNo, confidence float64, stream bool) []byte {
 // retries; a failed call is classified here, at the handler, per the repo's error-handling rules.
 func (g *gateway) serveJev(w http.ResponseWriter, r *http.Request, ri *reqInfo, src []byte) {
 	ri.ctx = r.Context() // everything below checks client cancellation through reqInfo
-	if g.cfg.mimirAPI != "openai" {
-		ri.status, ri.errMsg = http.StatusBadRequest, "jev needs the openai Mimir API"
-		writeError(w, http.StatusBadRequest, "router: cubbit/mimir-jev needs the openai Mimir API (MIMIR_API=openai)")
+	base := g.cfg.mimirV1URL
+	if g.cfg.mimirAPI == "openai" {
+		base = g.cfg.mimirURL
+	}
+	if base == "" {
+		ri.status, ri.errMsg = http.StatusBadRequest, "MIMIR_V1_URL is not set"
+		writeError(w, http.StatusBadRequest, "router: cubbit/mimir-jev needs MIMIR_V1_URL (Mimir's /v1 URL)")
 		ri.finish()
 		return
 	}
@@ -206,8 +210,8 @@ func (g *gateway) serveJev(w http.ResponseWriter, r *http.Request, ri *reqInfo, 
 		}},
 	})
 	hreq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
-		strings.TrimRight(g.mimirU.String(), "/")+"/systemone", bytes.NewReader(call))
-	if err != nil { // unreachable: the endpoint passed parseConfig
+		strings.TrimRight(base, "/")+"/systemone", bytes.NewReader(call))
+	if err != nil { // a malformed MIMIR_V1_URL can fail here
 		ri.status, ri.errMsg = http.StatusInternalServerError, err.Error()
 		writeError(w, http.StatusInternalServerError, "router: bad Mimir endpoint: "+err.Error())
 		ri.finish()
