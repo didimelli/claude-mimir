@@ -679,20 +679,24 @@ func TestGatewayOpenAINonStreamAndErrors(t *testing.T) {
 
 func TestParseConfigMimirAPI(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	cfg, err := parseConfig([]string{"--mimir-api", "openai"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_OPENAI_URL": "https://m/v1/"}))
-	if err != nil || cfg.mimirAPI != "openai" || cfg.mimirURL != "https://m/v1" ||
+	cfg, err := parseConfig([]string{"--mimir-api", "openai"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_V1_URL": "https://m/v1/"}))
+	if err != nil || cfg.mimirAPI != "openai" || cfg.mimirURL != "https://m/v1" || cfg.mimirV1URL != "https://m/v1" ||
 		fmt.Sprint(cfg.effort) != "map[cubbit/mimir:medium cubbit/mimir-duo:high cubbit/mimir-pro:high cubbit/mimir-slim:high cubbit/mimir-small:high]" ||
 		fmt.Sprint(cfg.replay) != "map[cubbit/mimir:map[preserve_thinking:true] cubbit/mimir-duo:map[clear_thinking:false] cubbit/mimir-pro:map[clear_thinking:false]]" {
 		t.Fatalf("%+v %v", cfg, err)
 	}
-	cfg, err = parseConfig([]string{"--mimir-effort", "cubbit/mimir-pro=none"}, env(map[string]string{"MIMIR_API": "openai", "MIMIR_API_KEY": "k", "MIMIR_OPENAI_URL": "https://m/v1"}))
+	cfg, err = parseConfig([]string{"--mimir-effort", "cubbit/mimir-pro=none"}, env(map[string]string{"MIMIR_API": "openai", "MIMIR_API_KEY": "k", "MIMIR_V1_URL": "https://m/v1"}))
 	if err != nil || cfg.effort["cubbit/mimir-pro"] != "none" {
 		t.Fatalf("openai accepts effort none: %+v %v", cfg, err)
+	}
+	cfg, err = parseConfig([]string{"--mimir-api", "openai"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_OPENAI_URL": "https://old/v1/"}))
+	if err != nil || cfg.mimirURL != "https://old/v1" || cfg.mimirV1URL != "https://old/v1" {
+		t.Fatalf("old MIMIR_OPENAI_URL still accepted: %+v %v", cfg, err)
 	}
 	if _, err := parseConfig([]string{"--mimir-effort", "cubbit/mimir-pro=none"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_ANTHROPIC_URL": "https://m/anthropic"})); err == nil {
 		t.Error("anthropic must reject effort none")
 	}
-	if _, err := parseConfig([]string{"--mimir-api", "openai"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_ANTHROPIC_URL": "https://m/anthropic"})); err == nil || !strings.Contains(err.Error(), "MIMIR_OPENAI_URL") {
+	if _, err := parseConfig([]string{"--mimir-api", "openai"}, env(map[string]string{"MIMIR_API_KEY": "k", "MIMIR_ANTHROPIC_URL": "https://m/anthropic"})); err == nil || !strings.Contains(err.Error(), "MIMIR_V1_URL") {
 		t.Errorf("openai without its URL: %v", err)
 	}
 	if _, err := parseConfig([]string{"--mimir-api", "grpc"}, env(map[string]string{"MIMIR_API_KEY": "k"})); err == nil {
