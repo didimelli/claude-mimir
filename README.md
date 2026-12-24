@@ -1,24 +1,24 @@
 # claude-mimir
 
-Run Cubbit's **Mimir** models as real [Claude Code](https://claude.com/claude-code) subagents, while the main conversation stays on Claude and on your Anthropic subscription.
+A local router that lets [Claude Code](https://claude.com/claude-code) use both Anthropic's Claude and Cubbit's **Mimir** models in the same session.
 
 Claude Code talks to a single `ANTHROPIC_BASE_URL`. `claude-mimir` puts a small local gateway (`it-router`, one Go binary, standard library only) at that URL. The gateway routes each request by its `model`:
 
 ```
-Claude Code --> it-router :4000 --+--> cubbit/*        --> Mimir: /v1 chat completions, translated (MIMIR_API=openai)
-                                  |                        or /anthropic, passed through and repaired (MIMIR_API=anthropic)
+Claude Code --> it-router :4000 --+--> cubbit/*        --> Mimir: /anthropic, passed through and repaired (MIMIR_API=anthropic, default)
+                                  |                        or /v1 chat completions, translated (MIMIR_API=openai)
                                   +--> anything else  --> api.anthropic.com, byte for byte
 ```
 
-The Claude side is never touched. The Mimir side gets the handful of fixes it needs to behave like the Anthropic API Claude Code expects.
+The main model and each subagent can be on either side, so a session can mix Claude and Mimir: Mimir as the main model with Claude subagents, Claude as the main model with Mimir subagents, or anything in between. The Claude side is never touched. The Mimir side gets the handful of fixes it needs to behave like the Anthropic API Claude Code expects.
 
 ## Why a gateway
 
-Mimir has an Anthropic-compatible endpoint, but Claude Code can't use it as is. Claude Code sends fields and message shapes Mimir rejects, Mimir streams events Claude Code rejects, and a session can only have one base URL. Without a gateway you would have to choose between Claude and Mimir for the whole session. With it, a Claude session can hand work to Mimir subagents, and those subagents can use every tool (read, edit, bash, …).
+Mimir has an Anthropic-compatible endpoint, but Claude Code can't use it as is. Claude Code sends fields and message shapes Mimir rejects, Mimir streams events Claude Code rejects, and a session can only have one base URL. Without a gateway you would have to choose between Claude and Mimir for the whole session. With it, one Claude Code session can use both: a session can run its main conversation and subagents on either provider, and every model gets every tool (read, edit, bash, …).
 
 ## Features
 
-- **Per-request routing** by model name: `cubbit/*` to Mimir, everything else to Anthropic.
+- **Per-request routing** by model name: `cubbit/*` to Mimir, everything else to Anthropic. Claude Code's server-side WebSearch is an exception: Mimir rejects the tool, so a `cubbit/*` request that declares it goes to Anthropic instead (logged with `web_search_for`).
 - **Claude leg untouched:** same headers (including your subscription login), same body, response streamed back undecoded. Nothing is rewritten, retried or buffered.
 - **Mimir leg shims**, each found by probing Mimir with real Claude Code requests (details in [Notes on the upstream API](#notes-on-the-upstream-api)):
   - credential swap: your Claude login never reaches Mimir;
@@ -27,9 +27,10 @@ Mimir has an Anthropic-compatible endpoint, but Claude Code can't use it as is. 
   - stream repairs;
   - Claude Code's reasoning effort forwarded to `mimir`, `mimir-pro` and `mimir-duo`, or pinned per model;
   - earlier reasoning replayed to `mimir`, `mimir-pro` and `mimir-duo` (`openai` mode);
-  - jev: `cubbit/mimir-jev` answers typed yes/no questions through Mimir `/systemone` (the last user message is the question, earlier turns the evidence) — reply is the jev JSON, verdict in the request log;
+  - jev: `cubbit/mimir-jev` answers typed yes/no questions through Mimir `/systemone` (the last user message is the question, earlier turns the evidence) — reply is the jev JSON, verdict in the request log; needs `MIMIR_API=openai`;
   - a local `count_tokens`;
   - error messages rewritten into the shapes Claude Code acts on.
+- **Autoguard:** when the main model is a `cubbit/*` model, `claude-mimir` starts in `dontAsk` mode with a `PreToolUse` hook that checks tool calls with Mimir's SystemOne (see [Mimir as the main model](#mimir-as-the-main-model-without-prompts)).
 - **Metadata-only request log** (`it-router.jsonl`): route, model, status, timings, message and tool counts, repairs applied. Never prompt text or credentials.
 - **Fail-fast config:** it refuses to start without the key or the endpoint, rather than failing on the first request.
 
@@ -40,12 +41,12 @@ Requires Go (to build) and Claude Code. The deploy scripts target macOS (launchd
 ```sh
 git clone https://github.com/didimelli/claude-mimir && cd claude-mimir
 
-# 1. Configuration: the key and the endpoint
+# 1. Configuration: the key and the endpoints (anthropic mode is the default)
 mkdir -p ~/.config/it-gateway
 cp .env.example ~/.config/it-gateway/env && chmod 600 ~/.config/it-gateway/env
-$EDITOR ~/.config/it-gateway/env          # set MIMIR_API_KEY, MIMIR_API and the endpoint for it
+$EDITOR ~/.config/it-gateway/env          # set MIMIR_API_KEY and the Mimir URLs
 
-# 2. Build and install it-router and run.sh into ~/.config/it-gateway/
+# 2. Build and install it-router, autoguard and run.sh into ~/.config/it-gateway/
 deploy/deploy.sh --dry-run && deploy/deploy.sh
 
 # 3. Keep it running with launchd
@@ -56,7 +57,7 @@ curl -s http://127.0.0.1:4000/router/health   # {"anthropic":"…","mimir":"dire
 # 4. The launcher
 cp deploy/claude-mimir ~/.local/bin/ && chmod +x ~/.local/bin/claude-mimir
 
-# 5. The subagents
+# 5. Optional: the Mimir subagents
 cp agents/mimir*.md ~/.claude/agents/
 ```
 
@@ -66,7 +67,7 @@ cp agents/mimir*.md ~/.claude/agents/
 
 > Don't put `ANTHROPIC_BASE_URL` in the `env` block of `~/.claude/settings.json`. That block overrides the process environment, so it would route every session through the gateway.
 
-**2. Have Mimir subagents.** A subagent runs on Mimir when its `model:` is a `cubbit/` model. The five in `agents/` cover the common cases:
+**2. Mix Claude and Mimir in the session.** Routing is per request by model name, so the main model and each subagent can be on either side: Mimir main model with Claude subagents, Claude main model with Mimir subagents, or a mix of agents. A subagent runs on Mimir when its `model:` is a `cubbit/` model; a Claude model runs on Anthropic. The six in `agents/` cover the common Mimir cases:
 
 | Agent | Model | Use it for |
 |---|---|---|
@@ -75,8 +76,9 @@ cp agents/mimir*.md ~/.claude/agents/
 | `mimir` | `cubbit/mimir` | routine delegated work: reading code, summarising, small edits (1M context) |
 | `mimir-slim` | `cubbit/mimir-slim` | small, fast tasks: lookups, short summaries, quick checks (262k context); same upstream model as `mimir-small` (Qwen) |
 | `mimir-small` | `cubbit/mimir-small` | the same upstream model as `mimir-slim` (Qwen), under its own alias |
+| `mimir-jev` | `cubbit/mimir-jev` | typed yes/no questions through Mimir SystemOne (needs `MIMIR_API=openai`); the last user message is the question, earlier turns the evidence |
 
-The windows are what Mimir's `/v1` reports (`max_model_len`); `/anthropic` rejects somewhat earlier (about 900k and 229k). Claude Code doesn't know these models, so on its own it assumes 200k and compacts a Mimir subagent there. `claude-mimir` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576`, which applies only to model IDs Claude Code doesn't recognise, so Mimir subagents get the full window and Claude models keep theirs. `mimir-slim` and `mimir-small` overflowing their smaller window is fine: the gateway turns Mimir's rejection into `prompt is too long`, and Claude Code compacts and retries.
+The windows are what Mimir's `/v1` reports (`max_model_len`); `/anthropic` rejects somewhat earlier (about 900k and 229k). Claude Code doesn't know these models, so on its own it assumes 200k and compacts a Mimir model there. `claude-mimir` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576`, which applies only to model IDs Claude Code doesn't recognise, so Mimir models get the full window and Claude models keep theirs. `mimir-slim` and `mimir-small` overflowing their smaller window is fine: the gateway turns Mimir's rejection into `prompt is too long`, and Claude Code compacts and retries.
 
 A minimal agent definition, for writing your own (`~/.claude/agents/<name>.md`):
 
@@ -93,16 +95,16 @@ verify what you claim, and finish with a concise report.
 
 Restart Claude Code once after adding agents, so a running session sees them.
 
-**3. Delegate to them.** Ask for it in plain words ("use the mimir-pro agent to read the storage package and summarise how compaction works"), or let Claude pick an agent from its description. The main conversation stays on Claude, while every turn of the subagent (its reasoning and its tool calls) runs on Mimir. Subagents can run in parallel and in the background like any other subagent.
+**3. Delegate to subagents.** Ask for it in plain words ("use the mimir-pro agent to read the storage package and summarise how compaction works"), or let the main model pick an agent from its description. Every turn of the subagent (its reasoning and its tool calls) runs on the model it is configured with: `cubbit/*` on Mimir, Claude on Anthropic. Subagents can run in parallel and in the background like any other subagent. From the default Mimir main model, this is also how you hand work to a Claude subagent, by defining one with a Claude model.
 
-**4. Check it is really Mimir.** `tail -f ~/Library/Logs/it-router.jsonl` while a subagent works shows lines with `"route":"mimir"`, `"model":"cubbit/…"` and `"status":200`. The main conversation's lines say `"route":"anthropic"`.
+**4. Check what ran where.** `tail -f ~/Library/Logs/it-router.jsonl` shows each request's `route` and `model`: Mimir requests say `"route":"mimir"` with `"model":"cubbit/…"`, Claude requests say `"route":"anthropic"`, and a rerouted WebSearch says `"route":"anthropic"` with `web_search_for`.
 
 **What to expect**
 
 - Mimir caches prompt prefixes, but only while each request repeats the previous one byte for byte, so its reasoning travels in Claude Code's history as `thinking` blocks.
-- Mimir streams report no token usage, so Claude Code's usage and cost figures don't include Mimir turns.
+- On `/anthropic` (the default), Mimir streams report no token usage, so Claude Code's usage and cost figures don't include Mimir turns; with `openai`, the gateway reports Mimir's real usage.
 - `mimir-duo` (and its legacy alias `mimir-pro`) sometimes spends a whole turn reasoning without producing anything. Claude Code then reports "Output token limit hit" and continues; see the notes below.
-- A bigger pattern that works well: a Mimir implementer subagent that writes the code test-first, and fresh Claude subagents that review it in rounds. Mimir does the volume of the work, and Claude keeps the judgement.
+- A mixed pattern that works well: a Mimir implementer writes the code test-first, and fresh Claude subagents review it in rounds. Mimir does the volume of the work, and Claude keeps the judgement.
 
 ### Mimir as the main model, without prompts
 
@@ -139,7 +141,7 @@ claude-mimir  --> headroom :8788 --> it-router :4000 --+--> cubbit/*   --> Mimir
                                                        +--> the rest  --> api.anthropic.com
 ```
 
-For `claude-mimir`, Headroom sits in front of the gateway, so it compresses Mimir requests too. It works on the Anthropic-format request, before the gateway translates it for `/v1` (`MIMIR_API=openai`).
+For `claude-mimir`, Headroom sits in front of the gateway, so it compresses Mimir requests too. It works on the Anthropic-format request before the gateway repairs it for `/anthropic` (the default) or translates it for `/v1` (`MIMIR_API=openai`).
 
 **Install**
 
@@ -192,7 +194,7 @@ As in [Usage](#usage), don't put `ANTHROPIC_BASE_URL` in the `env` block of `~/.
 **Check it**
 
 - `headroom savings`, or `PERF` lines (`tok_before`, `tok_after`, `tok_saved`) in the proxy logs.
-- `~/Library/Logs/it-router.jsonl` still shows `"route":"mimir"` for subagents and `"route":"anthropic"` for the main conversation.
+- `~/Library/Logs/it-router.jsonl` still shows `"route":"mimir"` for Mimir requests and `"route":"anthropic"` for Claude requests.
 
 **What was tested, and what was not.** Checked with Headroom 0.44.0: a non-streaming Mimir request with a large tool result (about 23k to 17k tokens), a streamed tool call and a streamed follow-up on `/v1`, and a `claude -p` turn with the Claude subscription login through both chains. Not tested: a long agent session, whether `--protect-tool-results` keeps an implementer's file reads exact, and Headroom's extra tool injection (a small request cost about 130 more input tokens through it). Compression also adds latency, several seconds on large payloads.
 
@@ -202,18 +204,18 @@ Everything comes from the environment. `deploy/run.sh` (what launchd runs) first
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `MIMIR_API_KEY` | yes | Mimir key, sent as `x-api-key`. Without it, `run.sh` reads `MIMIR_API_KEY_FILE` (default `~/.config/opencode/mimir-key`) |
-| `MIMIR_API` | no | `anthropic` (default for now) or `openai`; see [Two ways to reach Mimir](#two-ways-to-reach-mimir) (`--mimir-api`) |
-| `MIMIR_OPENAI_URL` | with `openai` | Mimir's OpenAI-compatible base URL, for example `https://<mimir host>/v1` (`--mimir-url` overrides it) |
+| `MIMIR_API_KEY` | yes | Mimir key, sent as `x-api-key` on `/anthropic` or `Authorization: Bearer` on `/v1`. Without it, `run.sh` reads `MIMIR_API_KEY_FILE` (default `~/.config/opencode/mimir-key`) |
+| `MIMIR_API` | no | `anthropic` (default) or `openai`; see [Two ways to reach Mimir](#two-ways-to-reach-mimir) (`--mimir-api`) |
 | `MIMIR_ANTHROPIC_URL` | with `anthropic` | Mimir's Anthropic-compatible endpoint, for example `https://<mimir host>/anthropic` (`--mimir-url` overrides it) |
+| `MIMIR_OPENAI_URL` | with `openai`, and for autoguard | Mimir's OpenAI-compatible base URL, for example `https://<mimir host>/v1` (`--mimir-url` overrides it). Autoguard reads it for SystemOne and review; jev needs it with `openai` |
 | `IT_ROUTER_PORT` | no | listen port, default `4000` (the listener binds to `127.0.0.1` only) |
 | `IT_ROUTER_LOG` | no | request log, default `~/Library/Logs/it-router.jsonl` |
-| `IT_RUNAWAY_GUARD` | no | `log` (default) records runaway replies in the request log, `off` turns that off (`--runaway-guard`); see [Runaway replies](#runaway-replies) |
+| `IT_RUNAWAY_GUARD` | no | `log` (default) records runaway replies in the request log (`openai` mode only), `off` turns that off (`--runaway-guard`); see [Runaway replies](#runaway-replies) |
 | `IT_MAX_REPLY_TEXT` | no | visible reply bytes from which a reply counts as a runaway, default `24576` (`--max-reply-text`) |
 
 `it-router` flags:
-- `--port`, `--host`, `--log`, `--mimir-url`;
-- `--anthropic`, the upstream for non-Mimir models;
+- `--port`, `--host`, `--log`, `--mimir-url`, `--mimir-api`;
+- `--anthropic`, the upstream for non-Mimir models (and rerouted WebSearch);
 - `--prefix`, the model prefix routed to Mimir (repeatable, default `cubbit/`);
 - `--mimir-effort model=effort`, see below;
 - `--runaway-guard log|off`, `--max-reply-text BYTES`, see [Runaway replies](#runaway-replies).
@@ -221,17 +223,17 @@ Everything comes from the environment. `deploy/run.sh` (what launchd runs) first
 ## Operating
 
 - **Health:** `curl -s http://127.0.0.1:4000/router/health`. Liveness: `GET /health/liveliness`.
-- **Deploy:** `deploy/deploy.sh` builds and installs `it-router` and `run.sh`. It backs up what it replaces to `~/.config/it-gateway/backup-<timestamp>/`, `--dry-run` shows what would change, and it never restarts anything.
+- **Deploy:** `deploy/deploy.sh` builds and installs `it-router`, `autoguard` and `run.sh`. It backs up what it replaces to `~/.config/it-gateway/backup-<timestamp>/`, `--dry-run` shows what would change, and it never restarts anything.
 - **Restart:** `launchctl bootout gui/$(id -u)/io.cubbit.it-router`, then **wait until `launchctl print gui/$(id -u)/io.cubbit.it-router` fails**, then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.cubbit.it-router.plist`. Bootstrapping too early fails with an I/O error. The gap is about 2 seconds, and sessions retry across it.
-- **Rollback:** restore `it-router` and `run.sh` from the latest backup directory, then restart.
+- **Rollback:** restore `it-router`, `autoguard` and `run.sh` from the latest backup directory, then restart.
 - **Logs:**
   - `~/Library/Logs/it-router.log` is the process output.
-  - `~/Library/Logs/it-router.jsonl` has one line per `/v1/messages` request: `ts` (local time, no offset) and `ts_utc` (UTC, RFC 3339), route, model, status, `upstream_host`, ttfb and total ms, message and tool counts, `orphan_tool_results`, `first_hash`, the upstream `request_id`. On the Mimir leg it also has `folded`, `dropped_fields`, `effort` and `stream_fixes`; with `openai`, also `mimir_api`, `input_tokens`, `output_tokens` (real, from Mimir), `cached_tokens` (prompt tokens Mimir read from its prefix cache), `tool_calls`, `reasoning_chunks`, `replayed_thinking` and `user_after_tool` (user messages sent right after tool results); for streamed replies also `text_chars`, `reasoning_chars`, `text_max_repeat`, `reasoning_max_repeat` and, when the reply looks like a runaway, `runaway`.
+  - `~/Library/Logs/it-router.jsonl` has one line per `/v1/messages` request: `ts` (local time, no offset) and `ts_utc` (UTC, RFC 3339), route, model, status, `upstream_host`, ttfb and total ms, message and tool counts, `orphan_tool_results`, `first_hash`, the upstream `request_id`. On the Mimir leg it also has `folded`, `dropped_blocks`, `hoisted`, `effort` and `stream_fixes`, plus `dropped_fields` in `anthropic` mode; with `openai`, also `mimir_api`, `input_tokens`, `output_tokens` (real, from Mimir), `cached_tokens` (prompt tokens Mimir read from its prefix cache), `tool_calls`, `reasoning_chunks`, `replayed_thinking` and `user_after_tool` (user messages sent right after tool results), and, for streamed replies, `text_chars`, `reasoning_chars`, `text_max_repeat`, `reasoning_max_repeat` and, when the reply looks like a runaway, `runaway`. A rerouted WebSearch adds `web_search_for`; a jev request has `jev_verdict`, `jev_p_yes` and `jev_confidence`.
   - `error: client went away` means the client left before the response was complete.
 
 ## Runaway replies
 
-Sometimes Mimir produces a reply that never ends: tens of thousands of tokens of text instead of a tool call, either one line repeated over and over or long unproductive deliberation. With the `openai` API the router measures every streamed reply, for the visible text and for the reasoning, and writes numbers to the request log. It changes nothing in what the client receives, and it never logs text.
+Sometimes Mimir produces a reply that never ends: tens of thousands of tokens of text instead of a tool call, either one line repeated over and over or long unproductive deliberation. In `openai` mode the router measures every streamed reply, for the visible text and for the reasoning, and writes numbers to the request log; the default `anthropic` mode does not measure replies. It changes nothing in what the client receives, and it never logs text.
 
 - `text_chars`, `reasoning_chars`: bytes of each.
 - `text_max_repeat`, `reasoning_max_repeat`: the highest number of times one identical line appeared inside any 60 consecutive non-empty lines. A loop that interleaves a few filler lines still shows up.
@@ -245,29 +247,30 @@ jq 'select(.runaway)' ~/Library/Logs/it-router.jsonl
 
 ## Two ways to reach Mimir
 
-Mimir serves the same models on two endpoints, and the gateway can use either (`MIMIR_API`):
+Mimir serves the same models on two endpoints, and the gateway can use either (`MIMIR_API`). **`anthropic` is the default.**
 
-- **`openai`**: the gateway translates each Anthropic Messages request into a Chat Completions request for `/v1`, and the reply (streamed or not) back into the Anthropic format. It writes the Anthropic stream itself, so the stream is well-formed by construction. Token usage is real, and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) works on every model.
+- **`anthropic` (default)**: the request goes to `/anthropic` nearly as is, and the gateway repairs what that endpoint gets wrong (the notes below). Claude Code's reasoning effort is forwarded for `mimir`, `mimir-pro` and `mimir-duo`; streams carry no token usage, and `mimir-pro`/`mimir-duo` can still reason a whole turn away on long contexts.
+- **`openai`**: the gateway translates each Anthropic Messages request into a Chat Completions request for `/v1`, and the reply (streamed or not) back into the Anthropic format. It writes the Anthropic stream itself, so the stream is well-formed by construction. Token usage is real, and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) works on every model. `cubbit/mimir-jev` requires this mode.
   - Request: the system prompt becomes a system message; mid-conversation system entries are folded as on `/anthropic`; text and images become content parts; `tool_use` blocks become `tool_calls` and `tool_result` blocks become `role: tool` messages; tools, `tool_choice`, `max_tokens`, `stop_sequences`, `temperature` and `top_p` map across.
   - Earlier reasoning: for `cubbit/mimir`, `cubbit/mimir-pro` and `cubbit/mimir-duo`, the `thinking` blocks of each assistant turn are joined with newlines and sent back as that message's `reasoning_content`, and the router adds `chat_template_kwargs`: `preserve_thinking: true` for `mimir`, `clear_thinking: false` for `mimir-pro` and `mimir-duo` (one upstream model). Measured on Mimir's `/v1` by prompt token counts (2026-12-03, after a transient server-side `clear_thinking` override on our account was removed): both `mimir` and `mimir-pro` keep replayed reasoning across tool calls and user messages, with the flags above or without any (the same probes on 2026-12-02, run under that override, showed `mimir-pro` dropping it at the next user message — that was the override, not the template; Mimir's `/anthropic` keeps it in all cases). Keys the client already sent in `chat_template_kwargs` are kept. `cubbit/mimir-slim` and `cubbit/mimir-small` (one upstream model) get no replay and their thinking is dropped as before. `redacted_thinking` and server tool blocks are always dropped. Against the same backend, replaying reasoning to `mimir` with `preserve_thinking` cut run time about 2x. The log counts replayed blocks in `replayed_thinking`.
   - Reply: text deltas, tool calls and their argument fragments become Anthropic blocks in order; `finish_reason` maps to `stop_reason` (`stop` → `end_turn`, `length` → `max_tokens`, `tool_calls` → `tool_use`); reasoning becomes a `thinking` block with an empty signature, the shape Mimir's `/anthropic` sends, which Claude Code keeps in its history and sends back on every later request, so the reasoning comes back through the `thinking` replay above; usage reports Mimir's cached prompt tokens as `cache_read_input_tokens`; errors are converted, with the same rewrites as below.
   - `--mimir-effort model=effort` sets the reasoning effort per model. Claude Code's own effort is never forwarded; each model gets an explicit level: `medium` for `cubbit/mimir`, `high` for `cubbit/mimir-pro` and `cubbit/mimir-duo`, and `high` for `cubbit/mimir-slim` and `cubbit/mimir-small`. The aliases are one upstream model each, so they share a level. The probe below predates the per-model levels: its `medium` runs on `mimir-pro`, then GLM, were probably running at `max`. On a deliberately hard probe prompt (7 runs each): no effort sent gave 1 runaway, a median of 201 s and up to 14k reasoning chunks; `none` gave 0, 88 s and up to 5.6k; `low` gave 0, 53 s and up to 7.1k; `medium` gave 0, 158 s and up to 10k; `high` gave 1 runaway in 14 runs over two batches. Set `low` if `mimir-duo` turns are too slow.
-- **`anthropic`**: the request goes to `/anthropic` nearly as is, and the gateway repairs what that endpoint gets wrong (the notes below).
 
-Why `openai` exists: on `/anthropic`, `mimir-pro` sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes, and none of `thinking`, `output_config.effort` or `budget_tokens` stops it. On a probe prompt, 4 of 7 runs did that on `/anthropic`, and 0 of 7 on `/v1` with effort `low` or `medium`. See issue #4.
+Why `openai` exists: on `/anthropic`, a `mimir-pro`/`mimir-duo` turn left with no effort at all sometimes reasons until `max_tokens` and returns an empty turn after about 3 minutes (4 of 7 probe runs; see [issue #4](https://github.com/didimelli/claude-mimir/issues/4)). Forwarding Claude Code's effort — the default on `/anthropic` — gave none in 12 runs from `low` to `max`, though on long agent contexts it reduces runaways without removing them. `openai` still adds real token usage, a stream the gateway writes itself, and replay of earlier reasoning; the default stays `anthropic` as the near-passthrough.
 
 ## Notes on the upstream API
 
-These apply to the `anthropic` mode unless they say otherwise.
+These apply to the `anthropic` mode (the default) unless they say otherwise.
 
 What the Mimir leg changes, and why. Each item was found by probing Mimir with real Claude Code requests.
 
 - **Credentials and headers.** The Claude login is dropped and `MIMIR_API_KEY` is sent as `x-api-key`. Only `content-type`, `accept`, `anthropic-version` and `user-agent` are forwarded.
+- **WebSearch.** Mimir rejects Anthropic's server-side `web_search` tool, so a Mimir request that declares it is routed to Anthropic instead and logged with `web_search_for`.
 - **Mid-conversation system messages.** Claude Code sends `role: system` entries mid-conversation, which `mimir-slim` rejects ("System message must be at the beginning").
   - They become user messages **in place**: text only, wrapped in `<system-reminder>`, with their `tool_addition` blocks dropped.
   - No earlier message changes, so the prompt prefix stays stable.
   - An entry wedged between a `tool_use` and its `tool_result` moves after the result.
-- **Dropped fields:** `metadata` (Anthropic account identifiers), `context_management`, `thinking` and `output_config`. Thinking is validated per model and differently for each (`thinking: adaptive` alone fails on `slim`, `mimir` rejects `budget_tokens`).
+- **Dropped fields:** `metadata` (Anthropic account identifiers) and `context_management` are always dropped; `thinking` and `output_config` are dropped unless the model has an effort set (`client` forwards them as received, a pinned level replaces them). Thinking is validated per model and differently for each (`thinking: adaptive` alone fails on `slim`, `mimir` rejects `budget_tokens`).
 - **Claude Code's effort is forwarded for `mimir`, `mimir-pro` and `mimir-duo`** (`--mimir-effort model=client`, the default): their `thinking` and `output_config` go through as received, so `/effort` in Claude Code sets them. Claude Code always sends adaptive thinking with an effort (`high` unless set), and both models accept every level from `low` to `max`.
   - On `mimir`, effort changes how long it reasons: on the probe prompt `max` reasoned about twice as long as `low` or `high`.
   - On `mimir-pro`/`mimir-duo` (one upstream model), no difference between `low` and `max` showed in 3 runs each.
@@ -296,7 +299,7 @@ What the Mimir leg changes, and why. Each item was found by probing Mimir with r
 
 ```sh
 go test -race ./...    # fold table/property tests, fuzz target FuzzFold, Mimir leg against fake upstreams,
-                       # stream repair (including random-stream properties), fail-fast config, clean SIGTERM exit
+                       # stream repair (including random-stream properties), autoguard, fail-fast config, clean SIGTERM exit
 ```
 
 `FOLD_REAL_BODIES=<dir of captured *.body files> go test -run TestFoldOnRealBodies` checks the fold on real captured requests. Don't commit those files, since they contain real prompts.
